@@ -1,0 +1,59 @@
+# All settings for the NBA model live here.
+
+# Folder where every input and output file is written.
+# The NBA_DATA_DIR environment variable overrides it when set.
+data_dir: "D:/S&Z 500 NBA"
+
+# Seasons are named by the year they end in: 2027 is the 2026-27 season.
+first_season: 2002
+current_season: auto   # auto = the season in progress, or a year such as 2027
+
+# The model is tested on this many most recent completed seasons and trained
+# on every season before them.
+test_seasons: 2
+
+num_simulations: 10000
+
+# Playoff bracket.
+# Left empty, seeds 1-10 in each conference are projected from the current
+# standings and the play-in is simulated. Once the real bracket is set, list
+# the eight first-round series here, with any games already won, for example:
+#
+# playoff_series:
+#   - {conference: East, high_seed: 1, high_team: "Cleveland Cavaliers", high_wins: 1,
+#      low_seed: 8, low_team: "Miami Heat", low_wins: 0}
+playoff_series: []
+
+conferences:
+  East:
+    - Atlanta Hawks
+    - Boston Celtics
+    - Brooklyn Nets
+    - Charlotte Hornets
+    - Chicago Bulls
+    - Cleveland Cavaliers
+    - Detroit Pistons
+    - Indiana Pacers
+    - Miami Heat
+    - Milwaukee Bucks
+    - New York Knicks
+    - Orlando Magic
+    - Philadelphia 76ers
+    - Toronto Raptors
+    - Washington Wizards
+  West:
+    - Dallas Mavericks
+    - Denver Nuggets
+    - Golden State Warriors
+    - Houston Rockets
+    - LA Clippers
+    - Los Angeles Lakers
+    - Memphis Grizzlies
+    - Minnesota Timberwolves
+    - New Orleans Pelicans
+    - Oklahoma City Thunder
+    - Phoenix Suns
+    - Portland Trail Blazers
+    - Sacramento Kings
+    - San Antonio Spurs
+    - Utah Jazz
