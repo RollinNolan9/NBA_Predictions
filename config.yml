@@ -10,6 +10,10 @@ current_season: auto   # auto = the season in progress, or a year such as 2027
 
 num_simulations: 10000
 
+# true also replays the 2013-14 to 2022-23 seasons against the betting line.
+# The first run downloads those lines, which takes about ten minutes.
+run_backtest: false
+
 # Playoff bracket.
 # Left empty, seeds 1-10 in each conference are projected from the current
 # standings and the play-in is simulated. Once the real bracket is set, list

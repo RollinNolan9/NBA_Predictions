@@ -4,8 +4,9 @@ Usage: python betting_lines.py SEASON OUTPUT_CSV
 SEASON is the year the season ends in, so 2026 means 2025-26.
 
 Games already in OUTPUT_CSV are not looked up again, so a daily run only
-fetches new games. ESPN has no line for some games (one checked in each of
-2023-24 and 2024-25 had none), and those are saved with an empty spread.
+fetches new games. OUTPUT_CSV can hold several seasons. ESPN has no line for some games
+(none of eight checked in each of 2023-24 and 2024-25), and those are saved with
+an empty spread.
 """
 import json
 import sys
@@ -20,6 +21,9 @@ import pandas as pd
 API = "https://site.api.espn.com/apis/site/v2/sports/basketball/nba/"
 COLUMNS = ["game_id", "date", "season", "home_team", "away_team", "home_score",
            "away_score", "provider", "home_spread", "home_moneyline", "away_moneyline"]
+
+# prediction sites that ESPN lists next to the sportsbook lines
+NOT_SPORTSBOOKS = {"numberfire", "teamrankings"}
 
 
 def get_json(path):
@@ -59,7 +63,7 @@ def finished_games(season):
 def add_line(game):
     """Return the game with its line, or without one when ESPN has no spread for it."""
     for line in get_json(f"summary?event={game['game_id']}").get("pickcenter") or []:
-        if line.get("spread") is not None:
+        if line.get("spread") is not None and line["provider"]["name"] not in NOT_SPORTSBOOKS:
             return {**game, "provider": line["provider"]["name"],
                     "home_spread": line["spread"],
                     "home_moneyline": line["homeTeamOdds"].get("moneyLine"),
@@ -76,7 +80,7 @@ def update_lines(season, path):
         new = pd.DataFrame(list(pool.map(add_line, todo)), columns=COLUMNS)
     lines = pd.concat([df for df in (saved, new) if len(df)] or [new])
     lines.sort_values(["date", "game_id"]).to_csv(path, index=False)
-    print(f"{len(games)} finished games, {len(todo)} looked up, {lines['home_spread'].notna().sum()} have a line")
+    print(f"{len(games)} finished games, {len(todo)} looked up, {lines.loc[lines['season'] == season, 'home_spread'].notna().sum()} have a line")
 
 
 if __name__ == "__main__":
