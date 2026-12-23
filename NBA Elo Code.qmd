@@ -1161,8 +1161,8 @@ validation_season <- season_label(validation_year)
 train_idx      <- which(model_df$home_season < validation_season)
 validation_idx <- which(model_df$home_season == validation_season)
 test_idx       <- which(model_df$home_season == test_season)
-# ten seasons of ESPN lines, ending before the test season
-backtest_years <- 2014:min(2023, test_year - 1L)
+# ESPN's lines start in 2013-14; the test season is scored separately
+backtest_years <- 2014:(test_year - 1L)
 stopifnot(length(train_idx) > 0, length(validation_idx) > 0, length(test_idx) > 0)
 
 X      <- data.matrix(model_df[, feature_cols])
@@ -1399,7 +1399,7 @@ cat("AUC:", auc(roc_obj), "\n")
 ```
 Backtest over Earlier Seasons
 ```{python}
-# downloading ten seasons of lines takes about ten minutes the first time
+# downloading every season's lines takes about 15 minutes the first time
 if cfg['run_backtest']:
     for year in r.backtest_years:
         betting_lines.update_lines(int(year), data_path("NBA Betting Lines.csv"))

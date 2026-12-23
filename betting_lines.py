@@ -4,9 +4,8 @@ Usage: python betting_lines.py SEASON OUTPUT_CSV
 SEASON is the year the season ends in, so 2026 means 2025-26.
 
 Games already in OUTPUT_CSV are not looked up again, so a daily run only
-fetches new games. OUTPUT_CSV can hold several seasons. ESPN has no line for some games
-(none of eight checked in each of 2023-24 and 2024-25), and those are saved with
-an empty spread.
+fetches new games. OUTPUT_CSV can hold several seasons. Games that ESPN has no
+line for are saved with an empty spread.
 """
 import json
 import sys
@@ -19,17 +18,20 @@ from pathlib import Path
 import pandas as pd
 
 API = "https://site.api.espn.com/apis/site/v2/sports/basketball/nba/"
+# has lines the first address lacks, including all of 2023-24 and 2024-25
+ODDS_API = "https://sports.core.api.espn.com/v2/sports/basketball/leagues/nba/events/{0}/competitions/{0}/odds?limit=50"
 COLUMNS = ["game_id", "date", "season", "home_team", "away_team", "home_score",
            "away_score", "provider", "home_spread", "home_moneyline", "away_moneyline"]
 
 # prediction sites that ESPN lists next to the sportsbook lines
-NOT_SPORTSBOOKS = {"numberfire", "teamrankings"}
+NOT_SPORTSBOOKS = {"numberfire", "teamrankings", "accuscore", "betegy"}
+PREFERRED = ["ESPN BET", "DraftKings"]
 
 
-def get_json(path):
+def get_json(url):
     for attempt in range(4):
         try:
-            with urllib.request.urlopen(API + path, timeout=30) as response:
+            with urllib.request.urlopen(url, timeout=30) as response:
                 return json.load(response)
         except (urllib.error.URLError, TimeoutError):
             if attempt == 3:
@@ -42,7 +44,7 @@ def finished_games(season):
     months = [(season - 1, m) for m in (10, 11, 12)] + [(season, m) for m in range(1, 7)]
     games = {}
     for year, month in months:
-        for event in get_json(f"scoreboard?dates={year}{month:02d}&limit=1000")["events"]:
+        for event in get_json(f"{API}scoreboard?dates={year}{month:02d}&limit=1000")["events"]:
             # season types: 2 regular season, 3 playoffs, 5 play-in
             if event["season"]["type"] not in (2, 3, 5) or not event["status"]["type"]["completed"]:
                 continue
@@ -60,15 +62,26 @@ def finished_games(season):
     return games
 
 
+def pick_line(lines):
+    """The first usable pre-game line, taking the preferred books first."""
+    usable = [line for line in lines
+              if line.get("spread") is not None
+              and line["provider"]["name"].lower() not in NOT_SPORTSBOOKS
+              and "live" not in line["provider"]["name"].lower()]
+    order = {book: i for i, book in enumerate(PREFERRED)}
+    return min(usable, key=lambda line: order.get(line["provider"]["name"], len(order)), default=None)
+
+
 def add_line(game):
     """Return the game with its line, or without one when ESPN has no spread for it."""
-    for line in get_json(f"summary?event={game['game_id']}").get("pickcenter") or []:
-        if line.get("spread") is not None and line["provider"]["name"] not in NOT_SPORTSBOOKS:
-            return {**game, "provider": line["provider"]["name"],
-                    "home_spread": line["spread"],
-                    "home_moneyline": line["homeTeamOdds"].get("moneyLine"),
-                    "away_moneyline": line["awayTeamOdds"].get("moneyLine")}
-    return game
+    line = (pick_line(get_json(f"{API}summary?event={game['game_id']}").get("pickcenter") or [])
+            or pick_line(get_json(ODDS_API.format(game["game_id"])).get("items") or []))
+    if line is None:
+        return game
+    return {**game, "provider": line["provider"]["name"],
+            "home_spread": line["spread"],
+            "home_moneyline": line["homeTeamOdds"].get("moneyLine"),
+            "away_moneyline": line["awayTeamOdds"].get("moneyLine")}
 
 
 def update_lines(season, path):

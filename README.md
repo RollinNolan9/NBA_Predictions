@@ -30,4 +30,4 @@ Everything adjustable is in `config.yml`: data folder, seasons, number of simula
 
 - **Season:** `auto` picks the season in progress, so nothing needs changing each year.
 - **Playoff bracket:** until you fill in `playoff_series`, seeds are projected from the current standings, using win percentage and then Elo rather than the NBA's full tiebreakers. Fill it in once the real bracket is set.
-- **Backtest:** `run_backtest: true` replays 2013-14 to 2022-23 against the betting line. The first run downloads those lines, which takes about ten minutes.
+- **Backtest:** `run_backtest: true` replays every season from 2013-14 up to the test season against the betting line. The first run downloads those lines, which takes about 15 minutes.

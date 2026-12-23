@@ -10,8 +10,8 @@ current_season: auto   # auto = the season in progress, or a year such as 2027
 
 num_simulations: 10000
 
-# true also replays the 2013-14 to 2022-23 seasons against the betting line.
-# The first run downloads those lines, which takes about ten minutes.
+# true also replays every season from 2013-14 up to the test season against the
+# betting line. The first run downloads those lines, which takes about 15 minutes.
 run_backtest: false
 
 # Playoff bracket.
