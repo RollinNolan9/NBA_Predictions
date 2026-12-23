@@ -16,7 +16,7 @@ Lost Access to the Original account so this is my work just copied from the old 
 
 The first run also installs the pinned R packages (`renv.lock`), Python 3.13 and the pinned Python packages (`requirements.txt`). The report is written to `NBA Elo Code.html`.
 
-The team stats come from stats.nba.com, which often blocks cloud servers. Run it from a home connection.
+A rebuild takes about two minutes after that and needs an internet connection.
 
 ## Settings
 

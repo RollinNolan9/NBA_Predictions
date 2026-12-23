@@ -535,7 +535,8 @@ franchise_map <- c(
   "New Orleans Hornets" = "New Orleans Pelicans",
   "NO/Oklahoma City Hornets" = "New Orleans Pelicans",
   "NO/Oklahoma City\r\n Hornets" = "New Orleans Pelicans",
-  "NO/Oklahoma City\n Hornets" = "New Orleans Pelicans"
+  "NO/Oklahoma City\n Hornets" = "New Orleans Pelicans",
+  "New Orleans/Oklahoma City Hornets" = "New Orleans Pelicans"
 )
 
 # Update the team names using mutate and if_else
