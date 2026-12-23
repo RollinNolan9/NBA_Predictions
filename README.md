@@ -24,6 +24,10 @@ A rebuild takes about two minutes after that and needs an internet connection.
 
 Predictions for today's games use ESPN's injury list at the time you run the rebuild, so run it as close to tip-off as you can. They are saved to `NBA Predictions Today.csv`.
 
+## No-money test
+
+`live_test.py` checks whether the betting line moves toward the model before tip-off. After a rebuild, `python live_test.py snapshot DATA_DIR LOG_DIR` saves today's predictions, injuries and lines together. `python live_test.py report LOG_DIR` scores every snapshot so far. The rules for deciding are at the top of the file.
+
 ## Settings
 
 Everything adjustable is in `config.yml`: data folder, seasons, number of simulations, the backtest and the playoff bracket.
