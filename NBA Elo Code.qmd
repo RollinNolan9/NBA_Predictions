@@ -666,6 +666,29 @@ nba_box <- hoopR::load_nba_team_box(seasons = years) %>%
 head(nba_box)
 write.csv(nba_box, data_path("NBA Team Box.csv"), row.names = FALSE)
 ```
+
+Rest and Injuries
+```{python}
+import sys
+sys.path.insert(0, os.getcwd())
+import betting_lines
+import player_impact
+```
+```{r}
+# who played, who sat out and why, for every game
+nba_player_box <- hoopR::load_nba_player_box(seasons = years) %>%
+  filter(as.Date(game_date) <= through_date) %>%
+  select(all_of(py$player_impact$COLUMNS))
+write.csv(nba_player_box, data_path("NBA Player Box.csv"), row.names = FALSE)
+rm(nba_player_box)
+
+today <- through_date + 1
+```
+```{python}
+# how injuries are measured is explained at the top of player_impact.py
+player_impact.build_features(data_path("NBA Player Box.csv"), data_path("NBA Season Data.csv"),
+                             data_path("NBA Rest and Injuries.csv"), str(r['format'](r.today)))
+```
 ```{python}
 nba_box1 = pd.read_csv(data_path("NBA Team Box.csv"))
 
@@ -872,8 +895,8 @@ nba_games <- bind_rows( nba_box_final %>%
       game_id = home_game_id,
       date    = as.Date(home_game_date),
       team    = home_team_display_name,
-      FG_PCT  = home_field_goal_pct,
       FG_MADE = home_field_goals_made,
+      FGA     = home_field_goals_attempted,
       REB     = home_total_rebounds,
       FG3_PCT = home_three_point_field_goal_pct,
       `3PM`   = home_three_point_field_goals_made,
@@ -888,8 +911,8 @@ nba_games <- bind_rows( nba_box_final %>%
       game_id = home_game_id,
       date    = as.Date(home_game_date),
       team    = away_team_display_name,
-      FG_PCT  = away_field_goal_pct,
       FG_MADE = away_field_goals_made,
+      FGA     = away_field_goals_attempted,
       REB     = away_total_rebounds,
       FG3_PCT = away_three_point_field_goal_pct,
       `3PM`   = away_three_point_field_goals_made,
@@ -900,8 +923,10 @@ nba_games <- bind_rows( nba_box_final %>%
       TOV     = away_turnovers
     )
 ) %>%
-  # compute 3‑pt% and AST/TOV ratio
+  # compute FG%, 3‑pt% and AST/TOV ratio. The source's own FG% column is wrong
+  # for all of 2017-18 (it averages 77%), so it is not used.
   mutate(
+    FG_PCT  = if_else(FGA   > 0, 100 * FG_MADE / FGA, NA_real_),
     FG3_PCT = if_else(`3PA` > 0, `3PM` / `3PA`, NA_real_),
     AST_TOV = if_else(TOV   > 0, AST    / TOV,   NA_real_)
   )
@@ -1059,6 +1084,12 @@ current_elo <- read.csv(data_path("NBA Elo Ratings.csv"),
 model_df <- model_df %>%
   left_join(pre_elo, by = c("home_game_id" = "game_id"))
 
+# Rest and injuries before each game, from player_impact.py
+rest_injuries  <- read.csv(data_path("NBA Rest and Injuries.csv"))
+rest_inj_feats <- setdiff(names(rest_injuries), "game_id")
+model_df <- model_df %>%
+  left_join(rest_injuries, by = c("home_game_id" = "game_id"))
+
 # Compute diff_… columns including ELO + advanced stats
 model_df <- model_df %>%
   mutate(
@@ -1093,7 +1124,8 @@ feature_cols <- c(
   home_ma15_feats, away_ma15_feats,
   home_ma30_feats, away_ma30_feats,
   "pre_home_elo", "pre_away_elo", "diff_pre_elo",
-  diff_adv_feats, diff_ma_feats
+  diff_adv_feats, diff_ma_feats,
+  rest_inj_feats
 )
 
 ```
@@ -1116,52 +1148,95 @@ get_season_string <- function(date_of_match) {
 ```{r}
 set.seed(42069)
 
-# Temporal split: train on past seasons, test on the most recent ones.
+# Split by time, oldest to newest: train, then validation, then test.
 # A random split puts games from the same week in both train and test,
 # which inflates accuracy relative to predicting genuinely unseen games.
-# The season in progress is in neither set.
-test_years   <- current_season - seq_len(cfg$test_seasons)
-test_seasons <- season_label(test_years)
-train_idx <- which(model_df$home_season < min(test_seasons))
-test_idx  <- which(model_df$home_season %in% test_seasons)
+# Validation decides when training stops. The test season is only used once,
+# in the evaluation below, so don't tune the model against it.
+# The season in progress is in none of them.
+test_year         <- current_season - 1L
+validation_year   <- current_season - 2L
+test_season       <- season_label(test_year)
+validation_season <- season_label(validation_year)
+train_idx      <- which(model_df$home_season < validation_season)
+validation_idx <- which(model_df$home_season == validation_season)
+test_idx       <- which(model_df$home_season == test_season)
+# ESPN's lines start in 2013-14; the test season is scored separately
+backtest_years <- 2014:(test_year - 1L)
+stopifnot(length(train_idx) > 0, length(validation_idx) > 0, length(test_idx) > 0)
 
 X      <- data.matrix(model_df[, feature_cols])
 y      <- model_df$point_margin
 
-dtrain <- xgb.DMatrix(X[train_idx,], label = y[train_idx])
-dtest  <- xgb.DMatrix(X[test_idx, ], label = y[test_idx])
+dtrain      <- xgb.DMatrix(X[train_idx, ],      label = y[train_idx])
+dvalidation <- xgb.DMatrix(X[validation_idx, ], label = y[validation_idx])
+dtest       <- xgb.DMatrix(X[test_idx, ],       label = y[test_idx])
+
+xgb_settings <- list(objective="reg:squarederror",
+                     eval_metric="rmse",
+                     eta              = 0.05,
+                     max_depth        = 3,
+                     subsample        = 0.8,
+                     colsample_bytree = 0.8)
 
 bst_reg <- xgb.train(
-  params                = list(objective="reg:squarederror",
-                               eval_metric="rmse",
-                               eta              = 0.05,
-                               max_depth        = 6,
-                               subsample        = 0.8,
-                               colsample_bytree = 0.8),
+  params                = xgb_settings,
   data                  = dtrain,
   nrounds               = 3000,
-  evals                 = list(train=dtrain, test=dtest),
-  early_stopping_rounds = 50
+  evals                 = list(train=dtrain, validation=dvalidation),
+  early_stopping_rounds = 50,
+  print_every_n         = 25
+)
+
+# For upcoming games, train again on every game played so far, for the number of
+# rounds that validation chose. The evaluation below never uses this model.
+bst_live <- xgb.train(
+  params  = xgb_settings,
+  data    = xgb.DMatrix(X, label = y),
+  nrounds = as.integer(xgb.attr(bst_reg, "best_iteration")) + 1L
 )
 
 ```
 
 ```{r}
+schedule_days <- read.csv(data_path("NBA Season Data.csv"), stringsAsFactors = FALSE) %>%
+  transmute(game_id, day = as.Date(substr(game_date, 1, 10)),
+            home = clean_names(home_display_name), away = clean_names(away_display_name))
+
+# Averages of each team's last 5, 15 and 30 games before a date, including the latest one
+current_form <- function(team_name, date_of_match) {
+  games <- nba_games %>%
+    filter(team == team_name, date < date_of_match) %>%
+    arrange(date)
+  stats <- c("FG_PCT", "FG_MADE", "REB", "FG3_PCT", "3PM", "AST", "TOV", "AST_TOV", "BLK", "STL")
+  if (nrow(games) < 30) stop("Fewer than 30 games for ", team_name, " before ", date_of_match)
+  form <- lapply(c(5, 15, 30), function(w) {
+    means <- colMeans(tail(games, w)[stats], na.rm = TRUE)
+    setNames(means, paste0("MA", w, "_", stats))
+  })
+  as_tibble(as.list(unlist(form)))
+}
+
+# Predict a game on the schedule. Elo and injuries are as of today, so this is for
+# today's games, not for looking back at old ones.
 predict_matchup <- function(home_team, away_team, date_of_match) {
   # 0) prep date & season
   date_of_match <- as.Date(date_of_match)
   season_input  <- get_season_string(date_of_match)
 
   # 1) rolling‐averages
-  h_ma <- home_ma %>%
-    filter(home_team_display_name == home_team, date <= date_of_match) %>%
-    slice_max(date, n = 1, with_ties = FALSE)
-  a_ma <- away_ma %>%
-    filter(away_team_display_name == away_team, date <= date_of_match) %>%
-    slice_max(date, n = 1, with_ties = FALSE)
-  if (nrow(h_ma)!=1 || nrow(a_ma)!=1) {
-    stop("Couldn’t find MA data on or before ", date_of_match)
+  h_ma <- current_form(home_team, date_of_match) %>% rename_with(~ paste0("home_", .))
+  a_ma <- current_form(away_team, date_of_match) %>% rename_with(~ paste0("away_", .))
+
+  # 1b) rest and injuries
+  scheduled <- schedule_days %>%
+    filter(home == home_team, away == away_team, day == date_of_match)
+  if (nrow(scheduled) != 1) {
+    stop("No game on the schedule for ", away_team, " at ", home_team, " on ", date_of_match)
   }
+  rest_inj <- rest_injuries %>%
+    filter(game_id == scheduled$game_id) %>%
+    select(all_of(rest_inj_feats))
 
   # 2) advanced/ELO lookup
   adv_cols <- c("elo_rating","off_rating","def_rating","net_rating","pace","pie")
@@ -1207,12 +1282,13 @@ predict_matchup <- function(home_team, away_team, date_of_match) {
            pre_away_elo = a_elo,
            diff_pre_elo = h_elo - a_elo),
     as_tibble(t(diff_adv)),
-    as_tibble(t(diff_ma))
+    as_tibble(t(diff_ma)),
+    rest_inj
   ) %>% select(all_of(feature_cols))
 
   # 6) — **only** change here — build DMatrix _without_ feature_names
   dm          <- xgb.DMatrix(data = as.matrix(new_obs))
-  pred_margin <- predict(bst_reg, dm)[1]
+  pred_margin <- predict(bst_live, dm)[1]
 
   # 7) winner & output
   pred_winner <- if (pred_margin > 0) home_team else away_team
@@ -1247,47 +1323,142 @@ xgb.plot.importance(
 )
 ```
 
+Betting Lines for the Test Season
+```{python}
+betting_lines.update_lines(int(r.test_year), data_path("NBA Betting Lines.csv"))
+```
+
+Evaluation on the Test Season
 ```{r}
-# 1) Get predictions on the test set
-pred_margin   <- predict(bst_reg, dtest)
-actual_margin <- y[test_idx]
+# Every method below predicts the home team's point margin for the same games
+read_lines <- function() {
+  read.csv(data_path("NBA Betting Lines.csv"), stringsAsFactors = FALSE) %>%
+    select(game_id, home_spread)
+}
 
-# 2) Regression metrics
-rmse <- sqrt(mean((pred_margin - actual_margin)^2))
-mae  <- mean(abs(pred_margin - actual_margin))
+results <- model_df[test_idx, ] %>%
+  transmute(
+    game_id = home_game_id,
+    actual  = point_margin,
+    model   = predict(bst_reg, dtest),
+    # 75 Elo points of home court, and about 28 Elo points per point of margin
+    elo     = (diff_pre_elo + 75) / 28,
+    home    = mean(y[train_idx])
+  ) %>%
+  left_join(read_lines(), by = "game_id") %>%
+  # a home spread of -5.5 means the market expects the home team to win by 5.5
+  mutate(line = -home_spread)
 
-cat("Test RMSE:", rmse, "\n")
-cat("Test MAE: ", mae,  "\n\n")
+score <- function(predicted, actual) {
+  data.frame(
+    games    = length(actual),
+    accuracy = mean((predicted > 0) == (actual > 0)),
+    mae      = mean(abs(predicted - actual)),
+    rmse     = sqrt(mean((predicted - actual)^2))
+  )
+}
 
-# 3) Classification via zero threshold
-pred_win   <- ifelse(pred_margin > 0, 1L, 0L)
-actual_win <- as.integer(actual_margin > 0)
+compare <- function(games, methods) {
+  bind_rows(lapply(methods, function(m) {
+    cbind(method = m, score(games[[m]], games$actual))
+  }))
+}
 
-accuracy <- mean(pred_win == actual_win)
-cat("Win/Loss accuracy:", accuracy, "\n")
+cat("All", test_season, "games\n")
+print(compare(results, c("model", "elo", "home")), digits = 4)
 
-# Baselines the model needs to beat
-home_baseline <- mean(actual_win)
-elo_pick <- as.integer(model_df$diff_pre_elo[test_idx] > -75)  # Elo + home court
-elo_baseline <- mean(elo_pick == actual_win, na.rm = TRUE)
-cat("Baseline — home team always wins:", home_baseline, "\n")
-cat("Baseline — pre-game Elo + home court:", elo_baseline, "\n")
+with_line <- results %>% filter(!is.na(line))
+cat("\nGames with a betting line\n")
+# a pick'em (line of 0) names no favorite, so it is left out of this table
+print(compare(filter(with_line, line != 0), c("line", "model", "elo", "home")), digits = 4)
 
-# 4) Confusion matrix
+# Bets against the spread: back the side the model likes more than the line does.
+# At the usual -110 price a bettor needs 52.4% to break even.
+against_spread <- function(games, min_edge) {
+  bets <- games %>%
+    filter(abs(model - line) >= min_edge, actual != line, model != line)
+  won  <- (bets$model > bets$line) == (bets$actual > bets$line)
+  ci   <- if (length(won)) binom.test(sum(won), length(won))$conf.int else c(NA, NA)
+  data.frame(min_edge = min_edge, bets = length(won), win_rate = mean(won),
+             low_95 = ci[1], high_95 = ci[2],
+             roi_at_minus_110 = mean(ifelse(won, 100 / 110, -1)))
+}
+cat("\nBets against the spread (break-even is 52.4%)\n")
+print(bind_rows(lapply(c(0, 3, 5), against_spread, games = with_line)), digits = 4)
+
+# Confusion matrix and AUC
+pred_win   <- as.integer(results$model > 0)
+actual_win <- as.integer(results$actual > 0)
 cm <- table(Predicted = pred_win, Actual = actual_win)
 print(cm)
 
-# 5) Optionally, ROC / AUC
 # install.packages("pROC")
 library(pROC)
-roc_obj <- roc(actual_win, pred_margin)  # using margin as “score”
+roc_obj <- roc(actual_win, results$model)  # using margin as “score”
 cat("AUC:", auc(roc_obj), "\n")
 ```
+Backtest over Earlier Seasons
+```{python}
+# downloading every season's lines takes about 15 minutes the first time
+if cfg['run_backtest']:
+    for year in r.backtest_years:
+        betting_lines.update_lines(int(year), data_path("NBA Betting Lines.csv"))
+```
 ```{r}
-result <- predict_matchup("Indiana Pacers",
-                "New York Knicks",
-                through_date + 1)
-print(result)
+# Each season is predicted by a model trained only on the seasons before it.
+# "without" is the same model with the rest and injury features taken out.
+if (cfg$run_backtest) {
+  season_year <- as.integer(substr(model_df$home_season, 1, 4)) + 1L
+
+  predict_season <- function(year, features) {
+    dmat <- function(i) xgb.DMatrix(data.matrix(model_df[i, features]), label = y[i])
+    set.seed(42069)
+    fit <- xgb.train(params = xgb_settings, data = dmat(which(season_year < year - 1)),
+                     nrounds = 3000, evals = list(validation = dmat(which(season_year == year - 1))),
+                     early_stopping_rounds = 50, verbose = 0)
+    predict(fit, dmat(which(season_year == year)))
+  }
+
+  backtest <- bind_rows(lapply(backtest_years, function(year) {
+    model_df[season_year == year, ] %>%
+      transmute(game_id = home_game_id, season = year, actual = point_margin,
+                model   = predict_season(year, feature_cols),
+                without = predict_season(year, setdiff(feature_cols, rest_inj_feats)),
+                elo     = (diff_pre_elo + 75) / 28)
+  })) %>%
+    left_join(read_lines(), by = "game_id") %>%
+    mutate(line = -home_spread)
+  write.csv(backtest, data_path("NBA Backtest.csv"), row.names = FALSE)
+
+  with_line <- filter(backtest, !is.na(line))
+  cat("Games with a betting line,", min(with_line$season), "to", max(with_line$season), "\n")
+  print(compare(filter(with_line, line != 0), c("line", "model", "without", "elo")), digits = 4)
+
+  cat("\nModel error by season (points)\n")
+  with_line %>%
+    group_by(season) %>%
+    summarise(games = n(), across(c(line, model, without, elo), ~ mean(abs(.x - actual)))) %>%
+    as.data.frame() %>%
+    print(digits = 4)
+
+  cat("\nBets against the spread (break-even is 52.4%)\n")
+  print(bind_rows(lapply(c(0, 3, 5), against_spread, games = with_line)), digits = 4)
+}
+```
+
+Today's Games
+```{r}
+todays_games <- filter(schedule_days, day == today, home %in% nba_teams, away %in% nba_teams)
+
+predictions <- bind_rows(lapply(seq_len(nrow(todays_games)), function(i) {
+  predict_matchup(todays_games$home[i], todays_games$away[i], today)
+}))
+if (nrow(predictions)) {
+  write.csv(predictions, data_path("NBA Predictions Today.csv"), row.names = FALSE)
+  print(predictions, n = Inf)
+} else {
+  cat("No NBA games today.\n")
+}
 
 cat("Season:", season_label(current_season),
     "| latest game used:", format(max(as.Date(nba_box_final$home_game_date))), "\n")

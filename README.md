@@ -18,9 +18,16 @@ The first run also installs the pinned R packages (`renv.lock`), Python 3.13 and
 
 A rebuild takes about two minutes after that and needs an internet connection.
 
+## Injuries and rest
+
+`player_impact.py` turns injuries into numbers. A missing player counts for their expected minutes times how far their recent production is above a replacement player's, so a star out costs a lot and a tenth man almost nothing. A new absence counts for more than an old one, because team ratings adjust to a long absence.
+
+Predictions for today's games use ESPN's injury list at the time you run the rebuild, so run it as close to tip-off as you can. They are saved to `NBA Predictions Today.csv`.
+
 ## Settings
 
-Everything adjustable is in `config.yml`: data folder, seasons, number of simulations and the playoff bracket.
+Everything adjustable is in `config.yml`: data folder, seasons, number of simulations, the backtest and the playoff bracket.
 
 - **Season:** `auto` picks the season in progress, so nothing needs changing each year.
 - **Playoff bracket:** until you fill in `playoff_series`, seeds are projected from the current standings, using win percentage and then Elo rather than the NBA's full tiebreakers. Fill it in once the real bracket is set.
+- **Backtest:** `run_backtest: true` replays every season from 2013-14 up to the test season against the betting line. The first run downloads those lines, which takes about 15 minutes.

@@ -8,11 +8,11 @@ data_dir: "D:/S&Z 500 NBA"
 first_season: 2002
 current_season: auto   # auto = the season in progress, or a year such as 2027
 
-# The model is tested on this many most recent completed seasons and trained
-# on every season before them.
-test_seasons: 2
-
 num_simulations: 10000
+
+# true also replays every season from 2013-14 up to the test season against the
+# betting line. The first run downloads those lines, which takes about 15 minutes.
+run_backtest: false
 
 # Playoff bracket.
 # Left empty, seeds 1-10 in each conference are projected from the current
