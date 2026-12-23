@@ -11,7 +11,8 @@ The question is whether the line then moves toward the model. That shows an edge
 much sooner than wins and losses do. The rules were fixed before the test began:
 - A pick is the first snapshot of a game where the model is MIN_EDGE or more
   points away from the line. Later snapshots of that game don't count.
-- It is judged by how far the line moved toward the pick by tip-off.
+- It is judged by how far that snapshot's book moved toward the pick by tip-off.
+  A missing closing line is not saved, so the next report looks it up again.
 - After PICKS_NEEDED picks, an average move of MOVE_NEEDED points covers the
   bookmaker's cut at -110. Less than that means no betting.
 """
@@ -85,8 +86,9 @@ def snapshot(data_dir, log_dir):
 def closing_line(game_id, book):
     """The book's closing line as an expected home margin, or None."""
     for item in get_json(ODDS_API.format(game_id)).get("items") or []:
-        if item["provider"]["name"] == book:
-            spread = ((item["homeTeamOdds"].get("close") or {}).get("pointSpread") or {}).get("american")
+        if (item.get("provider") or {}).get("name") == book:
+            odds = item.get("homeTeamOdds") or {}
+            spread = ((odds.get("close") or {}).get("pointSpread") or {}).get("american")
             try:
                 return -float(spread)
             except (TypeError, ValueError):
@@ -95,30 +97,60 @@ def closing_line(game_id, book):
 
 
 def score_games(games, log_dir):
-    """Add the closing line and final margin, looking each finished game up once."""
+    """Add each snapshot's closing line and the final margin.
+
+    Lookup is per game and book. A missing close is not written, so the next
+    report tries again instead of keeping an empty value forever.
+    """
     path = Path(log_dir) / "results.csv"
-    known = pd.read_csv(path) if path.exists() else pd.DataFrame(columns=["game_id", "close", "actual"])
+    cols = ["game_id", "book", "close", "actual"]
+    known = pd.read_csv(path) if path.exists() else pd.DataFrame(columns=cols)
+    if "book" not in known.columns:
+        known = pd.DataFrame(columns=cols)
+    known = known.dropna(subset=["close", "book"])
+    have = {(int(g), b) for g, b in known[["game_id", "book"]].itertuples(index=False)}
     new = []
-    for game_id, book in games[["game_id", "book"]].drop_duplicates("game_id").itertuples(index=False):
-        if game_id in set(known["game_id"]):
+    for game_id, book in games[["game_id", "book"]].drop_duplicates().itertuples(index=False):
+        key = (int(game_id), book)
+        if key in have:
             continue
         header = get_json(f"{API}summary?event={game_id}")["header"]["competitions"][0]
         if not header["status"]["type"]["completed"]:
             continue
+        close = closing_line(game_id, book)
+        if close is None:
+            continue
         score = {c["homeAway"]: int(c["score"]) for c in header["competitors"]}
-        new.append({"game_id": game_id, "close": closing_line(game_id, book),
+        new.append({"game_id": int(game_id), "book": book, "close": close,
                     "actual": score["home"] - score["away"]})
+        have.add(key)
     if new:
-        known = pd.concat([known, pd.DataFrame(new)]) if len(known) else pd.DataFrame(new)
+        known = pd.concat([known, pd.DataFrame(new)], ignore_index=True) if len(known) else pd.DataFrame(new)
         known.to_csv(path, index=False)
-    return games.merge(known, on="game_id")
+    return games.merge(known, on=["game_id", "book"])
+
+
+def take_picks(scored, min_edge=0):
+    """First snapshot of each game, optionally only those min_edge from the line."""
+    rows = scored if not min_edge else scored[(scored["model"] - scored["line"]).abs() >= min_edge]
+    return rows.drop_duplicates("game_id")
+
+
+def line_moves(picks):
+    """How far the closing line moved toward the pick, in points of home margin."""
+    side = (picks["model"] > picks["line"]).map({True: 1, False: -1})
+    return (side * (picks["close"] - picks["line"])).dropna()
+
+
+def against_spread(picks):
+    """True/False per decided game; pushes (actual == line) are left out."""
+    decided = picks[picks["actual"] != picks["line"]]
+    return (decided["model"] > decided["line"]) == (decided["actual"] > decided["line"])
 
 
 def describe(name, picks):
-    side = (picks["model"] > picks["line"]).map({True: 1, False: -1})
-    move = (side * (picks["close"] - picks["line"])).dropna()
-    decided = picks[picks["actual"] != picks["line"]]
-    won = (decided["model"] > decided["line"]) == (decided["actual"] > decided["line"])
+    move = line_moves(picks)
+    won = against_spread(picks)
     print(f"\n{name}: {len(picks)}")
     if len(move) > 1:
         margin = 1.96 * move.std() / len(move) ** 0.5
@@ -140,10 +172,9 @@ def report(log_dir):
     print(f"{len(files)} snapshots, {log['game_id'].nunique()} games, {scored['game_id'].nunique()} finished")
     if scored.empty:
         return
-    edge = (scored["model"] - scored["line"]).abs()
-    picks = scored[edge >= MIN_EDGE].drop_duplicates("game_id")
+    picks = take_picks(scored, MIN_EDGE)
     describe(f"Picks {MIN_EDGE}+ points from the line", picks)
-    describe("Every game, first snapshot", scored.drop_duplicates("game_id"))
+    describe("Every game, first snapshot", take_picks(scored))
     print(f"\n{len(picks)} of {PICKS_NEEDED} picks. To bet, the average move must reach {MOVE_NEEDED} points.")
 
 
