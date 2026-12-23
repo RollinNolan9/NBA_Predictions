@@ -6,36 +6,67 @@ format:
     toc: true
     toc-location: left
     self-contained: true
-jupyter: python3
+engine: knitr
 ---
+Settings and Data Download
+```{r}
+library(tidyverse)
+library(hoopR)
+library(reticulate)
+
+# pinned Python packages; reticulate downloads them (and Python) on first use
+py_require(readLines("requirements.txt"), python_version = "3.13")
+
+cfg <- yaml::read_yaml("config.yml")
+
+data_dir <- Sys.getenv("NBA_DATA_DIR", unset = cfg$data_dir)
+if (!dir.exists(data_dir)) stop("Data folder not found: ", data_dir, ". Set data_dir in config.yml.")
+data_path <- function(name) file.path(data_dir, name)
+
+first_season   <- as.integer(cfg$first_season)
+current_season <- if (identical(cfg$current_season, "auto")) {
+  as.integer(hoopR::most_recent_nba_season())
+} else {
+  as.integer(cfg$current_season)
+}
+years     <- first_season:current_season
+nba_teams <- unlist(cfg$conferences, use.names = FALSE)
+
+# NBA dates are US Eastern; only games before today are used
+through_date <- as.Date(format(Sys.time(), tz = "America/New_York")) - 1
+
+# "2026-27" for 2027
+season_label <- function(year) sprintf("%d-%02d", year - 1L, year %% 100L)
+
+nba_schedule <- hoopR::load_nba_schedule(seasons = years)
+write.csv(nba_schedule, data_path("NBA Season Data.csv"), row.names = FALSE)
+```
 ```{python}
 #reading in the libraries we need
 import pandas as pd
 import numpy as np
-import time
-import regex as re
-import math
-import cbbpy.mens_scraper as scrape
-import requests
-from bs4 import BeautifulSoup
-from datetime import datetime
+import os
+import re
 import random
-from random import randrange
-from xgboost import XGBRegressor
-from sklearn.model_selection import train_test_split
-from sklearn.metrics import accuracy_score
-from sklearn.preprocessing import OneHotEncoder
+
+# settings come from config.yml through the R chunk above
+cfg = r.cfg
+first_season = int(r.first_season)
+current_season = int(r.current_season)
+through_date = str(r['format'](r.through_date))
+
+def data_path(name):
+    return os.path.join(r.data_dir, name)
 ```
 
 List Helper Function
 ```{python}
 def game_outcome(win_prob, team1, team2):
     """
-    Simulate the outcome of a game given the favorite's win probability.
-    Returns team1 if the favorite wins, else team2.
+    Simulate the outcome of a game.
+    Returns team1 with probability win_prob, else team2.
     """
-    sim_prob = randrange(1, 100) / 100  # simulated probability (0.01 to 0.99)
-    if win_prob > sim_prob:
+    if random.random() < win_prob:
         return team1
     else:
         return team2
@@ -56,12 +87,8 @@ def game_odds(team_rating, opp_team_rating):
 Game Sim Function
 ```{python}
 def simulate_game(team1, team2):
-    rating1 = team_ratings[team1]
-    rating2 = team_ratings[team2]
-    if rating1 < rating2:
-        team1, team2 = team2, team1
-        rating1, rating2 = rating2, rating1
-    win_prob = game_odds(rating1, rating2)
+    # game_odds is symmetric, so no need to reorder by rating
+    win_prob = game_odds(teams[team1], teams[team2])
     return game_outcome(win_prob, team1, team2)
 ```
 
@@ -81,13 +108,9 @@ def play_in_func(game_list):
     loser_location = game_list[7]
     advance_round = game_list[8]
 
-    team_a_rating = teams[team_a] + 75
-    team_b_rating = teams[team_b]
-    if team_a_rating < team_b_rating:
-        team_a, team_b = team_b, team_a
-        team_a_rating, team_b_rating = team_b_rating, team_a_rating
-    win_prob = game_odds(team_a_rating, team_b_rating)
-    winner = game_outcome(win_prob, team_a, team_b)
+    # team_a is the home team in a play-in game, so it gets the +75 boost
+    team_a_win_prob = game_odds(teams[team_a] + 75, teams[team_b])
+    winner = game_outcome(team_a_win_prob, team_a, team_b)
 
     if winner == team_a:
         winner_destination[winner_location] = team_a
@@ -135,22 +158,8 @@ def playoff_func(game_list):
         home_team = team_a if is_home else team_b
         away_team = team_b if is_home else team_a
 
-        home_rating = teams[home_team] + 75
-        away_rating = teams[away_team]
-
-        if home_rating > away_rating:
-            favored_team = home_team
-            underdog_team = away_team
-            favored_rating = home_rating
-            underdog_rating = away_rating
-        else:
-            favored_team = away_team
-            underdog_team = home_team
-            favored_rating = away_rating
-            underdog_rating = home_rating
-
-        win_prob = game_odds(favored_rating, underdog_rating)
-        winner = game_outcome(win_prob, favored_team, underdog_team)
+        home_win_prob = game_odds(teams[home_team] + 75, teams[away_team])
+        winner = game_outcome(home_win_prob, home_team, away_team)
 
 # Update win counts based on winner
         if winner == team_a:
@@ -179,7 +188,7 @@ NBA Historical Data
 count = 0
 right = 0
 
-nba_season_data = pd.read_csv('D:/S&Z 500 NBA/2002-2025 NBA Season Data.csv')
+nba_season_data = pd.read_csv(data_path('NBA Season Data.csv'), low_memory=False)
 
 recent_games = nba_season_data.sort_values(by='date', ascending=False)
 
@@ -191,7 +200,8 @@ franchise_map = {
     "Charlotte Bobcats": "Charlotte Hornets",
     "New Orleans Hornets": "New Orleans Pelicans",
     "NO/Oklahoma City Hornets": "New Orleans Pelicans",
-    "NO/Oklahoma City\r\n Hornets": "New Orleans Pelicans"
+    "NO/Oklahoma City\r\n Hornets": "New Orleans Pelicans",
+    "NO/Oklahoma City\n Hornets": "New Orleans Pelicans"
 }
 
 season_elo_dict = {}
@@ -205,9 +215,17 @@ nba_season_data['pre_away_elo'] = np.nan
 
 teams = {}
 
-nba_season_data = nba_season_data[nba_season_data['status_type_completed'] == True]
+past_games = nba_season_data['game_date'].astype(str).str[:10] <= through_date
+completed = nba_season_data['status_type_completed'] == True
 
-for year in range(2002, 2026, 1):
+nba_season_data = nba_season_data[past_games & completed]
+
+for year in range(first_season, current_season + 1):
+    # regress every team 30% of the way back to the 1500 mean between seasons.
+    # Done as a season starts, so the final ratings are the current ones.
+    for team in teams:
+        teams[team] = 0.70 * teams[team] + 0.30 * 1500
+
     year_data = nba_season_data[nba_season_data['season'] == year].copy()
 
     year_data = year_data.sort_values(by='date')
@@ -244,13 +262,17 @@ for year in range(2002, 2026, 1):
       away_team_win_prob = 1 - home_team_win_prob
 
       # Update ratings
-      if home_score > away_score:
-        margin = abs(home_score - away_score)
-      else:
-        margin = abs(away_score - home_score)
+      margin = abs(home_score - away_score)
 
-      K = 15 * math.log(margin + 1, 10)
-      #K = 20
+      # FiveThirtyEight-style margin-of-victory multiplier: dampens the
+      # boost when the favorite wins big, so strong teams aren't
+      # over-credited for blowouts they were expected to deliver
+      if home_score > away_score:
+        winner_elo_diff = home_team_rating - away_team_rating
+      else:
+        winner_elo_diff = away_team_rating - home_team_rating
+
+      K = 20 * ((margin + 3) ** 0.8) / (7.5 + 0.006 * winner_elo_diff)
 
       #update ratings based on the margin
       if home_score > away_score:
@@ -270,19 +292,9 @@ for year in range(2002, 2026, 1):
         else:
             count += 1
 
-    team_average = sum(teams.values()) / len(teams)
-
     for team in teams:
         concatenated_team = team + '-' + str(year)
         season_elo_dict[concatenated_team] = teams[team]
-
-    for team in teams:
-        if teams[team] >= team_average:
-            team_modifier = (teams[team] - 1500) * .30
-            teams[team] = teams[team] - team_modifier
-        else:
-            teams_modifier = (1500 - teams[team]) * .30
-            teams[team] = teams[team] + teams_modifier
 
     nba_season_data.loc[year_data.index, ['pre_home_elo', 'pre_away_elo']] = year_data[['pre_home_elo', 'pre_away_elo']]
 
@@ -294,16 +306,83 @@ team_ratings_df = team_ratings_df[~team_ratings_df['Team'].str.contains('|'.join
 
 team_ratings_df = team_ratings_df[['Team', 'Elo Rating']].sort_values(by = 'Elo Rating', ascending = False, ignore_index = True)
 
-team_ratings_df.to_csv('D:/S&Z 500 NBA/NBA 2025 Elo Ratings.csv', index = True)
+team_ratings_df.to_csv(data_path('NBA Elo Ratings.csv'), index = True)
 
 season_elo_dict_df = pd.DataFrame.from_dict(season_elo_dict, orient='index', columns=['Elo Rating'])
 season_elo_dict_df.index.name = 'Team-Year'
 season_elo_dict_df = season_elo_dict_df.reset_index()
 season_elo_dict_df = season_elo_dict_df[~season_elo_dict_df['Team-Year'].str.contains('|'.join(drop_contains), case=False, na=False)]
 season_elo_dict_df = season_elo_dict_df[['Team-Year', 'Elo Rating']].sort_values(by = 'Elo Rating', ascending = False, ignore_index = True)
-season_elo_dict_df.to_csv('D:/S&Z 500 NBA/NBA 2025 Elo Ratings by Year.csv', index = True)
+season_elo_dict_df.to_csv(data_path('NBA Elo Ratings by Year.csv'), index = True)
+
+# Export each game's PRE-game Elo so the prediction model only ever sees
+# information available before tip-off (end-of-season Elo leaks the future)
+game_id_col = 'game_id' if 'game_id' in nba_season_data.columns else 'id'
+pre_game_elo = nba_season_data[[game_id_col, 'date', 'home_display_name',
+                                'away_display_name', 'pre_home_elo',
+                                'pre_away_elo']].rename(columns={game_id_col: 'game_id'})
+pre_game_elo = pre_game_elo.dropna(subset=['pre_home_elo', 'pre_away_elo'])
+pre_game_elo.to_csv(data_path('NBA Pre-Game Elo.csv'), index=False)
 
 print(f"Accuracy: {right/count:.2%}")
+```
+
+Playoff Bracket
+```{python}
+def projected_seeds():
+    """Rank each conference on regular-season record so far, Elo as the tiebreaker."""
+    season = nba_season_data[(nba_season_data['season'] == current_season)
+                             & (nba_season_data['season_type'] == 2)]
+    home_won = season['home_score'] > season['away_score']
+    results = pd.concat([
+        pd.DataFrame({'team': season['home_display_name'], 'win': home_won}),
+        pd.DataFrame({'team': season['away_display_name'], 'win': ~home_won}),
+    ])
+    win_pct = results.groupby('team')['win'].mean()
+    seeds = {}
+    for conference, names in cfg['conferences'].items():
+        missing = [name for name in names if name not in win_pct.index]
+        if missing:
+            raise ValueError(f"No {current_season} regular-season games for {missing}")
+        seeds[conference] = sorted(names, key=lambda t: (-win_pct[t], -teams[t]))
+    return seeds
+
+fixed_series = {}
+for series in cfg['playoff_series'] or []:
+    key = (series['conference'], int(series['high_seed']))
+    fixed_series[key] = [
+        series['high_team'], int(series['high_seed']), int(series['high_wins']),
+        series['low_team'], int(series['low_seed']), int(series['low_wins'])]
+
+expected = {(c, s) for c in cfg['conferences'] for s in (1, 2, 3, 4)}
+if fixed_series and set(fixed_series) != expected:
+    raise ValueError("playoff_series in config.yml must list seeds 1-4 for both conferences")
+
+seeds = None if fixed_series else projected_seeds()
+if seeds:
+    if ((nba_season_data['season'] == current_season) & (nba_season_data['season_type'] == 3)).any():
+        print("WARNING: the playoffs have started. Fill in playoff_series in config.yml, "
+              "or these odds ignore the real bracket and results.")
+    for conference, names in seeds.items():
+        print(conference, "projected seeds:", ', '.join(f"{i}. {t}" for i, t in enumerate(names[:10], 1)))
+
+def first_round(conference, seed, destination, slot):
+    """One first-round series. An unknown play-in opponent is left as None."""
+    if fixed_series:
+        matchup = fixed_series[(conference, seed)]
+    else:
+        opponent = 9 - seed
+        opponent_team = seeds[conference][opponent - 1] if opponent <= 6 else None
+        matchup = [seeds[conference][seed - 1], seed, 0, opponent_team, opponent, 0]
+    return matchup + [destination, slot, 'Semifinals']
+
+def play_in(conference, series_1, series_2):
+    """Seeds 7-10 play for the 7 and 8 spots."""
+    names = seeds[conference]
+    for_8th = [None, None, None, None, series_1, 3, None, None, 'First Round']
+    play_in_func([names[6], 7, names[7], 8, series_2, 3, for_8th, 0, 'First Round'])
+    play_in_func([names[8], 9, names[9], 10, for_8th, 2, None, None, 'Play-In'])
+    play_in_func(for_8th)
 ```
 
 NBA Playoffs
@@ -320,7 +399,9 @@ team_progress = {
     for team_name in teams.keys()
 }
 
-num_sims = int(input("Please enter the number of simulations: \n"))
+num_sims = int(cfg['num_simulations'])
+
+random.seed(42069)  # reproducible simulations
 
 for i in range(num_sims):
     #The Finals
@@ -332,43 +413,28 @@ for i in range(num_sims):
     east_finals = [None, None, 0, None, None, 0, nba_finals, 3, 'NBA Finals']
     east_semi_2 = [None, None, 0, None, None, 0, east_finals, 3, 'Conference Finals']
     east_semi_1 = [None, None, 0, None, None, 0, east_finals, 0, 'Conference Finals']
-    east_series_4 = ['Indiana Pacers', 4, 1, 'Milwaukee Bucks', 5, 0, east_semi_1, 3, 'Semifinals']
-    east_series_3 = ['New York Knicks', 3, 1, 'Detroit Pistons', 6, 1, east_semi_2, 3, 'Semifinals']
-    east_series_2 = ['Boston Celtics', 2, 1, 'Orlando Magic', 7, 0, east_semi_2, 0, 'Semifinals']
+    east_series_4 = first_round('East', 4, east_semi_1, 3)
+    east_series_3 = first_round('East', 3, east_semi_2, 3)
+    east_series_2 = first_round('East', 2, east_semi_2, 0)
     #the structure of the lists is:
     #home team, home seed, home games won
     #away team, away seed, away games won,
     #destination, games won, round advanced
-    east_series_1 = ['Cleveland Cavaliers', 1, 1, 'Miami Heat', 8, 0, east_semi_1, 0, 'Semifinals']
+    east_series_1 = first_round('East', 1, east_semi_1, 0)
 
     #West Playoffs
     west_finals = [None, None, 0, None, None, 0, nba_finals, 0, 'NBA Finals']
     west_semi_2 = [None, None, 0, None, None, 0, west_finals, 3, 'Conference Finals']
     west_semi_1 = [None, None, 0, None, None, 0, west_finals, 0, 'Conference Finals']
-    west_series_4 = ['Denver Nuggets', 4, 1, 'LA Clippers', 5, 1, west_semi_1, 3 , 'Semifinals']
-    west_series_3 = ['Los Angeles Lakers', 3, 0, 'Minnesota Timberwolves', 6, 1, west_semi_2, 3, 'Semifinals']
-    west_series_2 = ['Houston Rockets', 2, 0, 'Golden State Warriors', 7, 1, west_semi_2, 0 , 'Semifinals']
-    west_series_1 = ['Oklahoma City Thunder', 0, 1, 'Memphis Grizzlies', 8, 0, west_semi_1, 0 , 'Semifinals']
+    west_series_4 = first_round('West', 4, west_semi_1, 3)
+    west_series_3 = first_round('West', 3, west_semi_2, 3)
+    west_series_2 = first_round('West', 2, west_semi_2, 0)
+    west_series_1 = first_round('West', 1, west_semi_1, 0)
 
-    #East Play-In
-    #east_play_in_3 = ['Atlanta Hawks', 7, 'Miami Heat', 10, east_series_1, 3, None, None, 'First Round']
-    #east_play_in_1 = ['Atlanta Hawks', 7, 'Orlando Magic', 8, east_series_2, 2, east_play_in_3, 0, 'First Round']
-    #east_play_in_2 = ['Miami Heat', 10, 'Chicago Bulls', 9, east_play_in_3, 2, None, None, 'Play-In']
-
-    #West Play-In
-    #west_play_in_3 = ['Memphis Grizzlies', 8, 'Dallas Mavericks', 10, west_series_1, 3, None, None, 'First Round']
-    #west_play_in_1 = ['Golden State Warriors', 7, 'Memphis Grizzlies', 8,  west_series_2, 2, west_play_in_3, 0, 'First Round']
-    #west_play_in_2 = ['Sacramento Kings', 9, 'Dallas Mavericks', 10, west_play_in_3, 2, None, None, 'Play-In']
-
-    #East Playin 
-    #play_in_func(east_play_in_1)
-    #play_in_func(east_play_in_2)
-    #play_in_func(east_play_in_3)
-
-    #West Playin
-    #play_in_func(west_play_in_1)
-    #play_in_func(west_play_in_2)
-    #play_in_func(west_play_in_3)
+    #Play-In
+    if seeds:
+        play_in('East', east_series_1, east_series_2)
+        play_in('West', west_series_1, west_series_2)
 
     #East Round 1
     playoff_func(east_series_1)
@@ -397,6 +463,12 @@ for i in range(num_sims):
     #NBA Finals
     playoff_func(nba_finals)
 
+# a play-in team that never reached the first round was eliminated there
+if seeds:
+    for names in seeds.values():
+        for team in names[6:10]:
+            team_progress[team]['Play-In'] = num_sims - team_progress[team]['First Round']
+
 df_progress = pd.DataFrame.from_dict(team_progress, orient='index')
 
 df_progress = df_progress.sort_values(by="Champion", ascending=False)
@@ -414,102 +486,39 @@ df_progress['First Round'] = df_progress['First Round'].fillna('-')
 
 df_progress = df_progress.rename(columns={'Play-In': 'Play-In Elim'})
 
-df_progress = pd.merge(df_progress, logo_df, how='left')
+if 'logo_df' in globals():
+    df_progress = pd.merge(df_progress, logo_df, how='left')
 
 df_progress = pd.merge(df_progress, team_ratings_df, how='left')
 
-df_progress.to_csv('NBA 2025 Playoff Progress.csv', index = True)
+df_progress.to_csv(data_path('NBA Playoff Progress.csv'), index = True)
 
 print(df_progress)
 ```
 ```{r}
-library(tidyverse)
-library(hoopR)
-library(ggplot2)
-```
-```{r}
-nba_team_box <- hoopR::load_nba_team_box(2025:hoopR::most_recent_nba_season())
-
-glue::glue("{nrow(nba_team_box)} rows of NBA team boxscore data from {length(unique(nba_team_box$game_id))} games.")
-
-dplyr::glimpse(nba_team_box)
-
-write.csv(nba_team_box, "D:/S&Z 500 NBA/NBA Team Box.csv", row.names = FALSE)
-```
-
-```{r}
-# Fetch advanced stats for theregular season
-advanced_stats <- hoopR::nba_leaguedashteamstats(
-  measure_type = "Advanced",
-  season = year_to_season(most_recent_nba_season() -1),
-  season_type = "Regular Season"
-)
-
-# Access the team stats data frame
-team_advanced_stats_25 <- advanced_stats$LeagueDashTeamStats
-
-# View the structure
-write.csv(team_advanced_stats_25, "2025 NBA Team Advanced Stats.csv", row.names = FALSE)
-```
-
-```{r}  
-
-# Defining a function to generate all seasons from 2002-2025 to the most recent season
-get_all_seasons <- function(start_year = 2002, end_year = most_recent_nba_season()) {
-  sapply(start_year:end_year, year_to_season)
-}
-
-# Get all seasons
-all_seasons <- get_all_seasons()
-
-# Fetch advanced stats for all seasons
-all_advanced_stats <- lapply(all_seasons, function(season) {
-  # Fetch data for each season
-  stats <- hoopR::nba_leaguedashteamstats(
-    measure_type = "Advanced",
-    season = season,
-    season_type = "Regular Season"
-  )
-  stats$LeagueDashTeamStats$SEASON <- season
-  return(stats$LeagueDashTeamStats)
-})
-# Creating the advanced stats for all seasons
-t1 <-  hoopR::nba_leaguedashteamstats(
-    measure_type = "Advanced",
-    season = 2002,
-    season_type = "Regular Season"
-  )
-
-t2 <-  hoopR::nba_leaguedashteamstats(
-    measure_type = "Advanced",
-    season = 2024,
-    season_type = "Regular Season"
-  )
-
-t2
-
-years <- c(2002:2025)
-
-res <- vector(mode = "list", length =length(years))
-#Looping the data to get all the seasons in 1 frame
-for(i in 1:length(years)){
-    try({
-        t1 <- hoopR::nba_leaguedashteamstats(
-            measure_type = "Advanced",
-            season = years[i],
-            season_type = "Regular Season"
-        )
-    }, silent = TRUE)
-
-    if (!is.null(t1)) {
-        t1$LeagueDashTeamStats$SEASON <- years[i]
-        res[[i]] <- t1$LeagueDashTeamStats
-    } else {
-        res[[i]] <- NULL
+# Advanced stats for every season, plus the one before the first, which
+# supplies the first season's prior-year stats.
+# The season is always passed: hoopR 3.2.0 changed the default to last season.
+get_advanced_stats <- function(year, attempts = 3) {
+  for (attempt in seq_len(attempts)) {
+    stats <- try(
+      hoopR::nba_leaguedashteamstats(
+        measure_type = "Advanced",
+        season = season_label(year),
+        season_type = "Regular Season"
+      )$LeagueDashTeamStats,
+      silent = TRUE
+    )
+    if (is.data.frame(stats) && nrow(stats) > 0) {
+      stats$SEASON <- season_label(year)
+      return(stats)
     }
-
-    t1 <- NULL
+    Sys.sleep(5 * attempt)
+  }
+  stop("NBA Stats returned no advanced stats for ", season_label(year))
 }
+
+all_advanced_stats <- lapply((first_season - 1L):current_season, get_advanced_stats)
 
 # Combine all seasons into one data frame
 team_advanced_stats_all <- do.call(rbind, all_advanced_stats)
@@ -525,7 +534,9 @@ franchise_map <- c(
   "Charlotte Bobcats" = "Charlotte Hornets",
   "New Orleans Hornets" = "New Orleans Pelicans",
   "NO/Oklahoma City Hornets" = "New Orleans Pelicans",
-  "NO/Oklahoma City\r\n Hornets" = "New Orleans Pelicans"
+  "NO/Oklahoma City\r\n Hornets" = "New Orleans Pelicans",
+  "NO/Oklahoma City\n Hornets" = "New Orleans Pelicans",
+  "New Orleans/Oklahoma City Hornets" = "New Orleans Pelicans"
 )
 
 # Update the team names using mutate and if_else
@@ -541,7 +552,7 @@ team_advanced_stats_all <- team_advanced_stats_all %>%
 # Inspect the first few rows to verify the change:
 head(team_advanced_stats_all)
 
-write.csv(team_advanced_stats_all, "D:/S&Z 500 NBA/NBA Team Advanced Stats 2002-2025.csv", row.names = FALSE)
+write.csv(team_advanced_stats_all, data_path("NBA Team Advanced Stats.csv"), row.names = FALSE)
 ```
 
 
@@ -550,7 +561,7 @@ import pandas as pd
 import re
 
 # Read the CSV file
-df = pd.read_csv("D:/S&Z 500 NBA/NBA 2025 Elo Ratings by Year.csv")
+df = pd.read_csv(data_path("NBA Elo Ratings by Year.csv"))
 
 def convert_team_year_to_season(team_year):
     """
@@ -577,20 +588,20 @@ def convert_team_year_to_season(team_year):
     season = f"{start_year}-{str(year)[-2:]}"
     return season
 
-# Create a new column 'SEASON' by applying the conversion function on the "Team_Year" column
-df["SEASON"] = df["Team_Year"].apply(convert_team_year_to_season)
+# Create a new column 'SEASON' by applying the conversion function on the "Team-Year" column
+df["SEASON"] = df["Team-Year"].apply(convert_team_year_to_season)
 
-# (Optional) Remove the year part from the Team_Year column to keep only the team name,
+# (Optional) Remove the year part from the Team-Year column to keep only the team name,
 # and store the result in a new column "Team"
 def remove_year_from_team(team_year):
     if "-" in team_year:
         return team_year.rsplit("-", 1)[0].strip()
     return team_year
 
-df["TEAM_NAME"] = df["Team_Year"].apply(remove_year_from_team)
+df["TEAM_NAME"] = df["Team-Year"].apply(remove_year_from_team)
 
 # (Optional) Save the updated dataframe to a new CSV file
-df.to_csv("NBA_2025_Elo_Ratings_by_Year_updated1.csv", index=False)
+df.to_csv(data_path("NBA Elo Ratings by Team and Season.csv"), index=False)
 
 # Display the first few rows to verify changes
 print(df.head())
@@ -601,8 +612,8 @@ print(df.head())
 import pandas as pd
 
 # Load the CSV files
-elo_df = pd.read_csv("D:/S&Z 500 NBA/NBA_2025_Elo_Ratings_by_Year_updated1.csv")
-advanced_stats_df = pd.read_csv("D:/S&Z 500 NBA/NBA Team Advanced Stats 2002-2025.csv")
+elo_df = pd.read_csv(data_path("NBA Elo Ratings by Team and Season.csv"))
+advanced_stats_df = pd.read_csv(data_path("NBA Team Advanced Stats.csv"))
 ```
 ```{python}
 
@@ -638,24 +649,25 @@ print("\nMerged DataFrame preview:")
 print(merged_df.head())
 
 # Save the merged DataFrame to a new CSV file
-merged_df.to_csv("D:/S&Z 500 NBA/Merged_ELO_AdvancedStats.csv", index=False)
+merged_df.to_csv(data_path("Merged_ELO_AdvancedStats.csv"), index=False)
 
 
 ```
 
 ```{python}
 # Load the merged DataFrame
-merged_df = pd.read_csv("D:/S&Z 500 NBA/Merged_ELO_AdvancedStats.csv")
+merged_df = pd.read_csv(data_path("Merged_ELO_AdvancedStats.csv"))
 print("Merged DataFrame columns:", merged_df.columns.tolist())
 ```
 ```{r}
-nba_box <- hoopR::load_nba_team_box(seasons = years)
+nba_box <- hoopR::load_nba_team_box(seasons = years) %>%
+  filter(as.Date(game_date) <= through_date)
 
 head(nba_box)
-write.csv(nba_box, "D:/S&Z 500 NBA/NBA Team Box.csv", row.names = FALSE)
+write.csv(nba_box, data_path("NBA Team Box.csv"), row.names = FALSE)
 ```
 ```{python}
-nba_box1 = pd.read_csv("D:/S&Z 500 NBA/NBA Team Box.csv")
+nba_box1 = pd.read_csv(data_path("NBA Team Box.csv"))
 
 # Create the score differential
 nba_box1['score_diff'] = nba_box1['team_score'] - nba_box1['opponent_team_score']
@@ -682,10 +694,10 @@ def convert_season(single_year):
 # Applying the conversion function to the SEASON column
 nba_box1["season"] = nba_box1["season"].apply(convert_season)
 
-nba_box1.to_csv("D:/S&Z 500 NBA/NBA Team Box1.csv", index = False)
+nba_box1.to_csv(data_path("NBA Team Box1.csv"), index = False)
 ```
 ```{r}
-nba_box1 <- read.csv("D:/S&Z 500 NBA/NBA Team Box1.csv")
+nba_box1 <- read.csv(data_path("NBA Team Box1.csv"))
 seq_1 <- seq(1, nrow(nba_box1)- 1,by =2 )
 seq_2 <- seq(2, nrow(nba_box1),by =2 )
 
@@ -702,7 +714,7 @@ nba_box_wide <- nba_box_wide[ , !duplicated(colnames(nba_box_wide))]
 
 # Inspect
 head(nba_box_wide)
-write.csv(nba_box_wide, "D:/S&Z 500 NBA/NBA Team Box Wide.csv", row.names = FALSE)
+write.csv(nba_box_wide, data_path("NBA Team Box Wide.csv"), row.names = FALSE)
 ```
 
 ```{r}
@@ -759,10 +771,10 @@ selected <- nba_box_wide %>%
 
 # View the result
 head(selected)
-write.csv(selected, "D:/S&Z 500 NBA/NBA Team Box Final.csv", row.names = FALSE)
+write.csv(selected, data_path("NBA Team Box Final.csv"), row.names = FALSE)
 ```
 ```{r}
-nba_box_final <- read.csv("D:/S&Z 500 NBA/NBA Team Box Final.csv")
+nba_box_final <- read.csv(data_path("NBA Team Box Final.csv"))
 
 franchise_map <- c(
   "New Jersey Nets"               = "Brooklyn Nets",
@@ -770,7 +782,8 @@ franchise_map <- c(
   "Charlotte Bobcats"             = "Charlotte Hornets",
   "New Orleans Hornets"           = "New Orleans Pelicans",
   "NO/Oklahoma City Hornets"      = "New Orleans Pelicans",
-  "NO/Oklahoma City\r\n Hornets"  = "New Orleans Pelicans"
+  "NO/Oklahoma City\r\n Hornets"  = "New Orleans Pelicans",
+  "NO/Oklahoma City\n Hornets"  = "New Orleans Pelicans"
 )
 
 
@@ -787,25 +800,20 @@ nba_box_final <- nba_box_final %>%
     away_team_display_name = clean_names(away_team_display_name)
   )
 glimpse(nba_box_final)
-write.csv(nba_box_final, "D:/S&Z 500 NBA/NBA Team Box Final.csv", row.names = FALSE)
+write.csv(nba_box_final, data_path("NBA Team Box Final.csv"), row.names = FALSE)
 ```
 ```{r}
 
-# 1) define the “bad” seasons and teams
-bad_seasons <- "2001-02"
-bad_teams   <- c("Western Conf All-Stars", "Team Shaq", "Team Chuck", "Team Garnett", "World", "Leb", "Eastern Conf All-Stars", "Team Kenny", "Team Ernie", "Team Chris", "Team Dwyane", "Team Kobe", "Team Giannis", "Team Luka", "Team Jokic","Team Malone", "Team Iverson", "Team Lebron", "Team Durant", "NBA Rising Stars")
-
-# 2) Filtering like a brita
+# 1) keep games between two NBA teams, which drops All-Star and exhibition sides
 nba_box_clean <- nba_box_final %>%
   filter(
-    !home_season  %in% bad_seasons,
-    !away_season  %in% bad_seasons,
-    !home_team_display_name       %in% bad_teams,
-    !away_team_display_name %in% bad_teams
+    home_season != "2001-02",
+    home_team_display_name %in% nba_teams,
+    away_team_display_name %in% nba_teams
   )
 
-# 3) To the left to the left (join)
-adv_stats <- read.csv("D:/S&Z 500 NBA/Merged_ELO_AdvancedStats.csv", stringsAsFactors=FALSE) %>%
+# 2) To the left to the left (join)
+adv_stats <- read.csv(data_path("Merged_ELO_AdvancedStats.csv"), stringsAsFactors=FALSE) %>%
   mutate(
     TEAM_NAME = trimws(TEAM_NAME),
     SEASON    = trimws(SEASON)
@@ -832,12 +840,12 @@ model_df %>%
     pct_away_ELO_NA = mean(is.na(away_ELO.RATING))
   )
 
-write.csv(model_df, "D:/S&Z 500 NBA/NBA Model Data.csv", row.names = FALSE)
+write.csv(model_df, data_path("NBA Model Data.csv"), row.names = FALSE)
 ```
 ```{r}
 library(stringr)
 
-model_df <- read.csv("D:/S&Z 500 NBA/NBA Model Data.csv", 
+model_df <- read.csv(data_path("NBA Model Data.csv"), 
                      stringsAsFactors = FALSE, 
                      check.names = FALSE) %>%
   # 1) replace every dot with underscore
@@ -950,54 +958,70 @@ away_ma <- ma_stats %>%
   rename_with(~ paste0("away_", .), -c(game_id, date, team)) %>%
   rename(away_team_display_name = team)
 
-model_df <- nba_box_final %>%
+# use nba_box_clean so All-Star games and the partial 2001-02 season
+# don't end up in the training data
+model_df <- nba_box_clean %>%
   left_join(home_ma, by = c("home_game_id" = "game_id", "home_team_display_name")) %>%
   left_join(away_ma, by = c("home_game_id" = "game_id", "away_team_display_name"))
 
 # 4) Create your diff_MA5_… features
+# Named diff_MA5_/diff_MA15_/diff_MA30_ so they match the
+# "^diff_MA(5|15|30)_" pattern used to build feature_cols below
 model_df <- model_df %>%
   mutate(
-    diff_FG_PCT   = home_MA5_FG_PCT  - away_MA5_FG_PCT,
-    diff_FG_MADE  = home_MA5_FG_MADE - away_MA5_FG_MADE,
-    diff_REB      = home_MA5_REB     - away_MA5_REB,
-    diff_FG3_PCT  = home_MA5_FG3_PCT - away_MA5_FG3_PCT,
-    diff_3PM      = home_MA5_3PM     - away_MA5_3PM,
-    diff_AST      = home_MA5_AST     - away_MA5_AST,
-    diff_TOV      = home_MA5_TOV     - away_MA5_TOV,
-    diff_AST_TOV  = home_MA5_AST_TOV - away_MA5_AST_TOV,
-    diff_BLK      = home_MA5_BLK     - away_MA5_BLK,
-    diff_STL      = home_MA5_STL     - away_MA5_STL,
+    diff_MA5_FG_PCT   = home_MA5_FG_PCT  - away_MA5_FG_PCT,
+    diff_MA5_FG_MADE  = home_MA5_FG_MADE - away_MA5_FG_MADE,
+    diff_MA5_REB      = home_MA5_REB     - away_MA5_REB,
+    diff_MA5_FG3_PCT  = home_MA5_FG3_PCT - away_MA5_FG3_PCT,
+    diff_MA5_3PM      = home_MA5_3PM     - away_MA5_3PM,
+    diff_MA5_AST      = home_MA5_AST     - away_MA5_AST,
+    diff_MA5_TOV      = home_MA5_TOV     - away_MA5_TOV,
+    diff_MA5_AST_TOV  = home_MA5_AST_TOV - away_MA5_AST_TOV,
+    diff_MA5_BLK      = home_MA5_BLK     - away_MA5_BLK,
+    diff_MA5_STL      = home_MA5_STL     - away_MA5_STL,
     point_margin  = home_team_score  - away_team_score,
     win           = as.integer(point_margin > 0),
-    diff_FG_PCT15   = home_MA15_FG_PCT  - away_MA15_FG_PCT,
-    diff_FG_MADE15  = home_MA15_FG_MADE - away_MA15_FG_MADE,
-    diff_REB15      = home_MA15_REB     - away_MA15_REB,
-    diff_FG3_PCT15  = home_MA15_FG3_PCT - away_MA15_FG3_PCT,
-    diff_3PM15      = home_MA15_3PM     - away_MA15_3PM,
-    diff_AST15      = home_MA15_AST     - away_MA15_AST,
-    diff_TOV15      = home_MA15_TOV     - away_MA15_TOV,
-    diff_AST_TOV15  = home_MA15_AST_TOV - away_MA15_AST_TOV,
-    diff_BLK15      = home_MA15_BLK     - away_MA15_BLK,
-    diff_STL15      = home_MA15_STL     - away_MA15_STL,
-    diff_FG_PCT30   = home_MA30_FG_PCT  - away_MA30_FG_PCT,
-    diff_FG_MADE30  = home_MA30_FG_MADE - away_MA30_FG_MADE,
-    diff_REB30      = home_MA30_REB     - away_MA30_REB,
-    diff_FG3_PCT30  = home_MA30_FG3_PCT - away_MA30_FG3_PCT,
-    diff_3PM30      = home_MA30_3PM     - away_MA30_3PM,
-    diff_AST30      = home_MA30_AST     - away_MA30_AST,
-    diff_TOV30      = home_MA30_TOV     - away_MA30_TOV,
-    diff_AST_TOV30  = home_MA30_AST_TOV - away_MA30_AST_TOV,
-    diff_BLK30      = home_MA30_BLK     - away_MA30_BLK,
-    diff_STL30      = home_MA30_STL     - away_MA30_STL
+    diff_MA15_FG_PCT   = home_MA15_FG_PCT  - away_MA15_FG_PCT,
+    diff_MA15_FG_MADE  = home_MA15_FG_MADE - away_MA15_FG_MADE,
+    diff_MA15_REB      = home_MA15_REB     - away_MA15_REB,
+    diff_MA15_FG3_PCT  = home_MA15_FG3_PCT - away_MA15_FG3_PCT,
+    diff_MA15_3PM      = home_MA15_3PM     - away_MA15_3PM,
+    diff_MA15_AST      = home_MA15_AST     - away_MA15_AST,
+    diff_MA15_TOV      = home_MA15_TOV     - away_MA15_TOV,
+    diff_MA15_AST_TOV  = home_MA15_AST_TOV - away_MA15_AST_TOV,
+    diff_MA15_BLK      = home_MA15_BLK     - away_MA15_BLK,
+    diff_MA15_STL      = home_MA15_STL     - away_MA15_STL,
+    diff_MA30_FG_PCT   = home_MA30_FG_PCT  - away_MA30_FG_PCT,
+    diff_MA30_FG_MADE  = home_MA30_FG_MADE - away_MA30_FG_MADE,
+    diff_MA30_REB      = home_MA30_REB     - away_MA30_REB,
+    diff_MA30_FG3_PCT  = home_MA30_FG3_PCT - away_MA30_FG3_PCT,
+    diff_MA30_3PM      = home_MA30_3PM     - away_MA30_3PM,
+    diff_MA30_AST      = home_MA30_AST     - away_MA30_AST,
+    diff_MA30_TOV      = home_MA30_TOV     - away_MA30_TOV,
+    diff_MA30_AST_TOV  = home_MA30_AST_TOV - away_MA30_AST_TOV,
+    diff_MA30_BLK      = home_MA30_BLK     - away_MA30_BLK,
+    diff_MA30_STL      = home_MA30_STL     - away_MA30_STL
   )
 ```
 ```{r}
 # --- Advanced stats + ELO integration ---
-adv_stats <- read.csv("D:/S&Z 500 NBA/Merged_ELO_AdvancedStats.csv",
+adv_stats <- read.csv(data_path("Merged_ELO_AdvancedStats.csv"),
                       stringsAsFactors = FALSE) %>%
   # replace spaces or dots with underscores, then lowercase
   rename_with(~ str_replace_all(., "[[:space:]\\.]", "_")) %>%
   rename_with(tolower)
+
+# These stats (and the season Elo) are full-season aggregates, so they
+# contain the outcome of every game in that season. Relabel each season's
+# stats as inputs for the FOLLOWING season so a game is only ever
+# predicted with information available before it was played.
+next_season_string <- function(season) {
+  start <- as.integer(substr(season, 1, 4)) + 1
+  sprintf("%d-%02d", start, (start + 1) %% 100)
+}
+
+adv_stats <- adv_stats %>%
+  mutate(season = next_season_string(season))
 
 # Home‐prefixed version
 adv_home <- adv_stats %>%
@@ -1021,9 +1045,24 @@ model_df <- model_df %>%
   left_join(adv_away,
             by = c("away_team_display_name", "away_season"))
 
+# Per-game PRE-game Elo (computed during the Elo loop above) — unlike the
+# season-level elo_rating, this only reflects games played before tip-off
+pre_elo <- read.csv(data_path("NBA Pre-Game Elo.csv"),
+                    stringsAsFactors = FALSE) %>%
+  select(game_id, pre_home_elo, pre_away_elo)
+
+# Latest Elo ratings, used by predict_matchup for upcoming games
+current_elo <- read.csv(data_path("NBA Elo Ratings.csv"),
+                        stringsAsFactors = FALSE) %>%
+  transmute(team = Team, elo = Elo.Rating)
+
+model_df <- model_df %>%
+  left_join(pre_elo, by = c("home_game_id" = "game_id"))
+
 # Compute diff_… columns including ELO + advanced stats
 model_df <- model_df %>%
   mutate(
+    diff_pre_elo    = pre_home_elo - pre_away_elo,
     diff_elo_rating = home_elo_rating - away_elo_rating,
     diff_off_rating = home_off_rating - away_off_rating,
     diff_def_rating = home_def_rating - away_def_rating,
@@ -1053,6 +1092,7 @@ feature_cols <- c(
   home_ma5_feats, away_ma5_feats,
   home_ma15_feats, away_ma15_feats,
   home_ma30_feats, away_ma30_feats,
+  "pre_home_elo", "pre_away_elo", "diff_pre_elo",
   diff_adv_feats, diff_ma_feats
 )
 
@@ -1074,10 +1114,16 @@ get_season_string <- function(date_of_match) {
 
 ```
 ```{r}
-set.seed(42069)  
-n   <- nrow(model_df)
-train_idx <- sample.int(n, size = floor(0.8 * n))  # 80% of rows
-test_idx  <- setdiff(seq_len(n), train_idx)
+set.seed(42069)
+
+# Temporal split: train on past seasons, test on the most recent ones.
+# A random split puts games from the same week in both train and test,
+# which inflates accuracy relative to predicting genuinely unseen games.
+# The season in progress is in neither set.
+test_years   <- current_season - seq_len(cfg$test_seasons)
+test_seasons <- season_label(test_years)
+train_idx <- which(model_df$home_season < min(test_seasons))
+test_idx  <- which(model_df$home_season %in% test_seasons)
 
 X      <- data.matrix(model_df[, feature_cols])
 y      <- model_df$point_margin
@@ -1088,12 +1134,14 @@ dtest  <- xgb.DMatrix(X[test_idx, ], label = y[test_idx])
 bst_reg <- xgb.train(
   params                = list(objective="reg:squarederror",
                                eval_metric="rmse",
-                               eta         = 0.005,
-                               max_depth   = 6),
+                               eta              = 0.05,
+                               max_depth        = 6,
+                               subsample        = 0.8,
+                               colsample_bytree = 0.8),
   data                  = dtrain,
-  nrounds               = 200,
-  watchlist             = list(train=dtrain, test=dtest),
-  early_stopping_rounds = 10
+  nrounds               = 3000,
+  evals                 = list(train=dtrain, test=dtest),
+  early_stopping_rounds = 50
 )
 
 ```
@@ -1131,6 +1179,13 @@ predict_matchup <- function(home_team, away_team, date_of_match) {
   names(h_adv_df) <- paste0("home_", adv_cols)
   names(a_adv_df) <- paste0("away_", adv_cols)
 
+  # 2b) pre-game Elo: each team's latest rating
+  h_elo <- current_elo$elo[current_elo$team == home_team]
+  a_elo <- current_elo$elo[current_elo$team == away_team]
+  if (length(h_elo) != 1 || length(a_elo) != 1) {
+    stop("Missing current Elo rating for one or both teams")
+  }
+
   # 3) diffs for advanced/ELO
   diff_adv <- purrr::map_dbl(adv_cols, function(col) {
     h_adv_df[[paste0("home_", col)]] - a_adv_df[[paste0("away_", col)]]
@@ -1148,6 +1203,9 @@ predict_matchup <- function(home_team, away_team, date_of_match) {
     h_ma    %>% select(all_of(home_ma_feats)),
     a_ma    %>% select(all_of(away_ma_feats)),
     h_adv_df, a_adv_df,
+    tibble(pre_home_elo = h_elo,
+           pre_away_elo = a_elo,
+           diff_pre_elo = h_elo - a_elo),
     as_tibble(t(diff_adv)),
     as_tibble(t(diff_ma))
   ) %>% select(all_of(feature_cols))
@@ -1208,6 +1266,13 @@ actual_win <- as.integer(actual_margin > 0)
 accuracy <- mean(pred_win == actual_win)
 cat("Win/Loss accuracy:", accuracy, "\n")
 
+# Baselines the model needs to beat
+home_baseline <- mean(actual_win)
+elo_pick <- as.integer(model_df$diff_pre_elo[test_idx] > -75)  # Elo + home court
+elo_baseline <- mean(elo_pick == actual_win, na.rm = TRUE)
+cat("Baseline — home team always wins:", home_baseline, "\n")
+cat("Baseline — pre-game Elo + home court:", elo_baseline, "\n")
+
 # 4) Confusion matrix
 cm <- table(Predicted = pred_win, Actual = actual_win)
 print(cm)
@@ -1221,7 +1286,10 @@ cat("AUC:", auc(roc_obj), "\n")
 ```{r}
 result <- predict_matchup("Indiana Pacers",
                 "New York Knicks",
-                "2025-05-27")
+                through_date + 1)
 print(result)
+
+cat("Season:", season_label(current_season),
+    "| latest game used:", format(max(as.Date(nba_box_final$home_game_date))), "\n")
 ```
 

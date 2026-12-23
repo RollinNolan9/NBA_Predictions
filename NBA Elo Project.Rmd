@@ -10,18 +10,7 @@ library(hoopR)
 library(dplyr)
 ```
 
-Game Info
-```{r}
-years <-  list(2002:2025)
-
-seasons <- NULL
-
-for (year in years){
-  temp_season <-  load_nba_schedule(year)
-  seasons <- rbind(seasons, temp_season, fill = TRUE)}
-
-write.csv(seasons, "D:/S&Z 500 NBA/2002-2025 NBA Season Data.csv")
-```
+The season download that was here is now the first step of `NBA Elo Code.qmd`.
 
 ```{r}
 
