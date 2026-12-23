@@ -871,8 +871,8 @@ nba_games <- bind_rows( nba_box_final %>%
       game_id = home_game_id,
       date    = as.Date(home_game_date),
       team    = home_team_display_name,
-      FG_PCT  = home_field_goal_pct,
       FG_MADE = home_field_goals_made,
+      FGA     = home_field_goals_attempted,
       REB     = home_total_rebounds,
       FG3_PCT = home_three_point_field_goal_pct,
       `3PM`   = home_three_point_field_goals_made,
@@ -887,8 +887,8 @@ nba_games <- bind_rows( nba_box_final %>%
       game_id = home_game_id,
       date    = as.Date(home_game_date),
       team    = away_team_display_name,
-      FG_PCT  = away_field_goal_pct,
       FG_MADE = away_field_goals_made,
+      FGA     = away_field_goals_attempted,
       REB     = away_total_rebounds,
       FG3_PCT = away_three_point_field_goal_pct,
       `3PM`   = away_three_point_field_goals_made,
@@ -899,8 +899,10 @@ nba_games <- bind_rows( nba_box_final %>%
       TOV     = away_turnovers
     )
 ) %>%
-  # compute 3‑pt% and AST/TOV ratio
+  # compute FG%, 3‑pt% and AST/TOV ratio. The source's own FG% column is wrong
+  # for all of 2017-18 (it averages 77%), so it is not used.
   mutate(
+    FG_PCT  = if_else(FGA   > 0, 100 * FG_MADE / FGA, NA_real_),
     FG3_PCT = if_else(`3PA` > 0, `3PM` / `3PA`, NA_real_),
     AST_TOV = if_else(TOV   > 0, AST    / TOV,   NA_real_)
   )
@@ -1115,20 +1117,27 @@ get_season_string <- function(date_of_match) {
 ```{r}
 set.seed(42069)
 
-# Temporal split: train on past seasons, test on the most recent ones.
+# Split by time, oldest to newest: train, then validation, then test.
 # A random split puts games from the same week in both train and test,
 # which inflates accuracy relative to predicting genuinely unseen games.
-# The season in progress is in neither set.
-test_years   <- current_season - seq_len(cfg$test_seasons)
-test_seasons <- season_label(test_years)
-train_idx <- which(model_df$home_season < min(test_seasons))
-test_idx  <- which(model_df$home_season %in% test_seasons)
+# Validation decides when training stops. The test season is only used once,
+# in the evaluation below, so don't tune the model against it.
+# The season in progress is in none of them.
+test_year         <- current_season - 1L
+validation_year   <- current_season - 2L
+test_season       <- season_label(test_year)
+validation_season <- season_label(validation_year)
+train_idx      <- which(model_df$home_season < validation_season)
+validation_idx <- which(model_df$home_season == validation_season)
+test_idx       <- which(model_df$home_season == test_season)
+stopifnot(length(train_idx) > 0, length(validation_idx) > 0, length(test_idx) > 0)
 
 X      <- data.matrix(model_df[, feature_cols])
 y      <- model_df$point_margin
 
-dtrain <- xgb.DMatrix(X[train_idx,], label = y[train_idx])
-dtest  <- xgb.DMatrix(X[test_idx, ], label = y[test_idx])
+dtrain      <- xgb.DMatrix(X[train_idx, ],      label = y[train_idx])
+dvalidation <- xgb.DMatrix(X[validation_idx, ], label = y[validation_idx])
+dtest       <- xgb.DMatrix(X[test_idx, ],       label = y[test_idx])
 
 bst_reg <- xgb.train(
   params                = list(objective="reg:squarederror",
@@ -1139,8 +1148,9 @@ bst_reg <- xgb.train(
                                colsample_bytree = 0.8),
   data                  = dtrain,
   nrounds               = 3000,
-  evals                 = list(train=dtrain, test=dtest),
-  early_stopping_rounds = 50
+  evals                 = list(train=dtrain, validation=dvalidation),
+  early_stopping_rounds = 50,
+  print_every_n         = 25
 )
 
 ```
@@ -1246,40 +1256,80 @@ xgb.plot.importance(
 )
 ```
 
+Betting Lines for the Test Season
+```{python}
+import sys
+sys.path.insert(0, os.getcwd())
+import betting_lines
+
+betting_lines.update_lines(int(r.test_year), data_path("NBA Betting Lines.csv"))
+```
+
+Evaluation on the Test Season
 ```{r}
-# 1) Get predictions on the test set
-pred_margin   <- predict(bst_reg, dtest)
-actual_margin <- y[test_idx]
+# Every method below predicts the home team's point margin for the same games
+lines <- read.csv(data_path("NBA Betting Lines.csv"), stringsAsFactors = FALSE) %>%
+  select(game_id, home_spread)
 
-# 2) Regression metrics
-rmse <- sqrt(mean((pred_margin - actual_margin)^2))
-mae  <- mean(abs(pred_margin - actual_margin))
+results <- model_df[test_idx, ] %>%
+  transmute(
+    game_id = home_game_id,
+    actual  = point_margin,
+    model   = predict(bst_reg, dtest),
+    # 75 Elo points of home court, and about 28 Elo points per point of margin
+    elo     = (diff_pre_elo + 75) / 28,
+    home    = mean(y[train_idx])
+  ) %>%
+  left_join(lines, by = "game_id") %>%
+  # a home spread of -5.5 means the market expects the home team to win by 5.5
+  mutate(line = -home_spread)
 
-cat("Test RMSE:", rmse, "\n")
-cat("Test MAE: ", mae,  "\n\n")
+score <- function(predicted, actual) {
+  data.frame(
+    games    = length(actual),
+    accuracy = mean((predicted > 0) == (actual > 0)),
+    mae      = mean(abs(predicted - actual)),
+    rmse     = sqrt(mean((predicted - actual)^2))
+  )
+}
 
-# 3) Classification via zero threshold
-pred_win   <- ifelse(pred_margin > 0, 1L, 0L)
-actual_win <- as.integer(actual_margin > 0)
+compare <- function(games, methods) {
+  bind_rows(lapply(methods, function(m) {
+    cbind(method = m, score(games[[m]], games$actual))
+  }))
+}
 
-accuracy <- mean(pred_win == actual_win)
-cat("Win/Loss accuracy:", accuracy, "\n")
+cat("All", test_season, "games\n")
+print(compare(results, c("model", "elo", "home")), digits = 4)
 
-# Baselines the model needs to beat
-home_baseline <- mean(actual_win)
-elo_pick <- as.integer(model_df$diff_pre_elo[test_idx] > -75)  # Elo + home court
-elo_baseline <- mean(elo_pick == actual_win, na.rm = TRUE)
-cat("Baseline — home team always wins:", home_baseline, "\n")
-cat("Baseline — pre-game Elo + home court:", elo_baseline, "\n")
+with_line <- results %>% filter(!is.na(line))
+cat("\nGames with a betting line\n")
+# a pick'em (line of 0) names no favorite, so it is left out of this table
+print(compare(filter(with_line, line != 0), c("line", "model", "elo", "home")), digits = 4)
 
-# 4) Confusion matrix
+# Bets against the spread: back the side the model likes more than the line does.
+# At the usual -110 price a bettor needs 52.4% to break even.
+against_spread <- function(games, min_edge) {
+  bets <- games %>%
+    filter(abs(model - line) >= min_edge, actual != line, model != line)
+  won  <- (bets$model > bets$line) == (bets$actual > bets$line)
+  ci   <- if (length(won)) binom.test(sum(won), length(won))$conf.int else c(NA, NA)
+  data.frame(min_edge = min_edge, bets = length(won), win_rate = mean(won),
+             low_95 = ci[1], high_95 = ci[2],
+             roi_at_minus_110 = mean(ifelse(won, 100 / 110, -1)))
+}
+cat("\nBets against the spread (break-even is 52.4%)\n")
+print(bind_rows(lapply(c(0, 3, 5), against_spread, games = with_line)), digits = 4)
+
+# Confusion matrix and AUC
+pred_win   <- as.integer(results$model > 0)
+actual_win <- as.integer(results$actual > 0)
 cm <- table(Predicted = pred_win, Actual = actual_win)
 print(cm)
 
-# 5) Optionally, ROC / AUC
 # install.packages("pROC")
 library(pROC)
-roc_obj <- roc(actual_win, pred_margin)  # using margin as “score”
+roc_obj <- roc(actual_win, results$model)  # using margin as “score”
 cat("AUC:", auc(roc_obj), "\n")
 ```
 ```{r}

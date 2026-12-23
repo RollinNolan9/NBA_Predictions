@@ -8,10 +8,6 @@ data_dir: "D:/S&Z 500 NBA"
 first_season: 2002
 current_season: auto   # auto = the season in progress, or a year such as 2027
 
-# The model is tested on this many most recent completed seasons and trained
-# on every season before them.
-test_seasons: 2
-
 num_simulations: 10000
 
 # Playoff bracket.
