@@ -502,7 +502,9 @@ xgb_settings <- list(objective="reg:squarederror",
                      eta              = 0.05,
                      max_depth        = 3,
                      subsample        = 0.8,
-                     colsample_bytree = 0.8)
+                     colsample_bytree = 0.8,
+                     # each step averages 20 trees, so a prediction depends much less on the random seed
+                     num_parallel_tree = 20)
 
 bst_reg <- xgb.train(
   params                = xgb_settings,
