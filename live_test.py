@@ -112,7 +112,7 @@ def score_games(games, log_dir):
                     "actual": score["home"] - score["away"]})
     if new:
         known = pd.concat([known, pd.DataFrame(new)]) if len(known) else pd.DataFrame(new)
-        known.to_csv(path, index=False)
+        known.dropna(subset=["close"]).to_csv(path, index=False)
     return games.merge(known, on="game_id")
 
 

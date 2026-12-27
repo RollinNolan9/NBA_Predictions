@@ -1,6 +1,7 @@
 """Run with: python -m unittest"""
 import contextlib
 import io
+import re
 import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
@@ -32,6 +33,19 @@ class AllStarBreak(unittest.TestCase):
             games.to_csv(path, index=False)
             features = player_impact.absence_features(player_impact.load_player_games(path))
         self.assertEqual(features["missing_minutes"].tolist(), [0, 36])
+
+
+class TeamRecords(unittest.TestCase):
+    def test_nba_cup_final_does_not_count(self):
+        # season_games lives in the notebook, so its source is read from there
+        notebook = (Path(__file__).parent / "NBA Elo Code.qmd").read_text(encoding="utf-8")
+        source = re.search(r"def season_games.*?\n\n", notebook, re.S).group()
+        games = pd.DataFrame(
+            [("2025-12-14", "STD", "Knicks", "Spurs", 90, 100), ("2025-12-16", "CC", "Knicks", "Spurs", 124, 113)],
+            columns=["date", "type_abbreviation", "home_display_name", "away_display_name", "home_score", "away_score"])
+        scope = {"nba_season_data": games.assign(season=2026, season_type=2), "current_season": 2026}
+        exec(source, scope)
+        self.assertEqual(scope["season_games"](2)["winner"].tolist(), ["Spurs"])
 
 
 class LiveTest(unittest.TestCase):
@@ -80,6 +94,7 @@ class LiveTest(unittest.TestCase):
         self.lines = [{"spread": -2.5, "provider": DRAFTKINGS, "homeTeamOdds": {}, "awayTeamOdds": {}}]
         self.snapshot()
         self.assertIn("Against the spread: 1-0", self.run_quietly(live_test.report, self.log))
+        self.assertEqual(len(pd.read_csv(self.log / "results.csv")), 0)
         self.odds = [{"provider": DRAFTKINGS, "homeTeamOdds": {"close": {"pointSpread": {"american": "-5.5"}}}}]
         self.run_quietly(live_test.report, self.log)
         results = pd.read_csv(self.log / "results.csv")

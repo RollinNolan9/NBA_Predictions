@@ -58,6 +58,8 @@ first_season = int(r.first_season)
 current_season = int(r.current_season)
 through_date = str(r['format'](r.through_date))
 
+HOME_COURT_ELO = 75  # Elo points for playing at home
+
 def data_path(name):
     return os.path.join(r.data_dir, name)
 ```
@@ -111,8 +113,8 @@ def play_in_func(game_list):
     loser_location = game_list[7]
     advance_round = game_list[8]
 
-    # team_a is the home team in a play-in game, so it gets the +75 boost
-    team_a_win_prob = game_odds(teams[team_a] + 75, teams[team_b])
+    # team_a is the home team in a play-in game, so it gets the home court boost
+    team_a_win_prob = game_odds(teams[team_a] + HOME_COURT_ELO, teams[team_b])
     winner = game_outcome(team_a_win_prob, team_a, team_b)
 
     if winner == team_a:
@@ -142,14 +144,18 @@ def playoff_func(game_list):
 
     team_a = game_list[0]
     team_a_seed = game_list[1]
-    team_b = game_list[3]
-    team_b_seed = game_list[4]
-    winner_location = game_list[7]
-    winner_destination = game_list[6]
-    advance_round = game_list[8]
+    team_b = game_list[2]
+    team_b_seed = game_list[3]
+    winner_destination = game_list[4]
+    winner_location = game_list[5]
+    advance_round = game_list[6]
 
-    # home court goes to the better seed, but in the Finals to the better record
-    if advance_round == 'Champion':
+    # home court goes to the better seed, but in the Finals to the better record.
+    # Once a series has started, it belongs to the team that hosted game 1.
+    host = game_1_host.get(frozenset((team_a, team_b)))
+    if host:
+        team_b_has_home_court = host == team_b
+    elif advance_round == 'Champion':
         team_b_has_home_court = record(team_b) > record(team_a)
     else:
         team_b_has_home_court = team_b_seed < team_a_seed
@@ -167,7 +173,7 @@ def playoff_func(game_list):
         home_team = team_a if is_home else team_b
         away_team = team_b if is_home else team_a
 
-        home_win_prob = game_odds(teams[home_team] + 75, teams[away_team])
+        home_win_prob = game_odds(teams[home_team] + HOME_COURT_ELO, teams[away_team])
         winner = game_outcome(home_win_prob, home_team, away_team)
 
 # Update win counts based on winner
@@ -221,8 +227,8 @@ nba_season_data['away_display_name'] = nba_season_data['away_display_name'].repl
 
 nba_season_data['pre_home_elo'] = np.nan
 nba_season_data['pre_away_elo'] = np.nan
-# Elo points for playing at home, none at a neutral site
-nba_season_data['home_court'] = np.where(nba_season_data['neutral_site'] == True, 0, 75)
+# nobody is at home at a neutral site
+nba_season_data['home_court_elo'] = np.where(nba_season_data['neutral_site'] == True, 0, HOME_COURT_ELO)
 
 teams = {}
 
@@ -265,7 +271,7 @@ for year in range(first_season, current_season + 1):
       year_data.at[index, 'pre_away_elo'] = teams[away_team]
 
       # Get current ratings
-      home_team_rating = teams[home_team] + row['home_court']
+      home_team_rating = teams[home_team] + row['home_court_elo']
       away_team_rating = teams[away_team]
 
       # Win probabilities
@@ -331,7 +337,7 @@ season_elo_dict_df.to_csv(data_path('NBA Elo Ratings by Year.csv'), index = True
 game_id_col = 'game_id' if 'game_id' in nba_season_data.columns else 'id'
 pre_game_elo = nba_season_data[[game_id_col, 'date', 'home_display_name',
                                 'away_display_name', 'pre_home_elo',
-                                'pre_away_elo', 'home_court']].rename(columns={game_id_col: 'game_id'})
+                                'pre_away_elo', 'home_court_elo']].rename(columns={game_id_col: 'game_id'})
 pre_game_elo = pre_game_elo.dropna(subset=['pre_home_elo', 'pre_away_elo'])
 pre_game_elo.to_csv(data_path('NBA Pre-Game Elo.csv'), index=False)
 
@@ -340,17 +346,24 @@ print(f"Accuracy: {right/count:.2%}")
 
 Playoff Bracket
 ```{python}
-def season_results(season_type):
-    """Winner and loser of every finished game this season."""
+def season_games(season_type):
+    """This season's finished games with their winner and loser, oldest first."""
+    # CC is the NBA Cup final, which doesn't count in team records
     games = nba_season_data[(nba_season_data['season'] == current_season)
-                            & (nba_season_data['season_type'] == season_type)]
+                            & (nba_season_data['season_type'] == season_type)
+                            & (nba_season_data['type_abbreviation'] != 'CC')].sort_values('date')
     home, away = games['home_display_name'], games['away_display_name']
     home_won = games['home_score'] > games['away_score']
-    return home.where(home_won, away), away.where(home_won, home)
+    return games.assign(winner=home.where(home_won, away), loser=away.where(home_won, home))
 
-winners, losers = season_results(2)
-wins, losses = Counter(winners), Counter(losers)
-playoff_wins = Counter(zip(*season_results(3)))
+regular_season = season_games(season_type=2)
+wins, losses = Counter(regular_season['winner']), Counter(regular_season['loser'])
+
+playoffs = season_games(season_type=3)
+playoff_wins = Counter(zip(playoffs['winner'], playoffs['loser']))
+game_1_host = {}
+for home, away in zip(playoffs['home_display_name'], playoffs['away_display_name']):
+    game_1_host.setdefault(frozenset((home, away)), home)
 
 def record(team):
     """Regular-season win percentage, 0 before the first game, with Elo as the tiebreaker."""
@@ -365,8 +378,8 @@ fixed_series = {}
 for series in cfg['playoff_series'] or []:
     key = (series['conference'], int(series['high_seed']))
     fixed_series[key] = [
-        series['high_team'], int(series['high_seed']), 0,
-        series['low_team'], int(series['low_seed']), 0]
+        series['high_team'], int(series['high_seed']),
+        series['low_team'], int(series['low_seed'])]
 
 expected = {(c, s) for c in cfg['conferences'] for s in (1, 2, 3, 4)}
 if fixed_series and set(fixed_series) != expected:
@@ -374,9 +387,9 @@ if fixed_series and set(fixed_series) != expected:
 
 seeds = None if fixed_series else projected_seeds()
 if seeds:
-    if ((nba_season_data['season'] == current_season) & (nba_season_data['season_type'] == 3)).any():
-        print("WARNING: the playoffs have started. Fill in playoff_series in config.yml, "
-              "or these odds ignore the real bracket and results.")
+    if playoff_wins:
+        print("WARNING: the playoffs have started. Fill in playoff_series in config.yml. Until then "
+              "the bracket is a projection, and results only count for matchups it gets right.")
     for conference, names in seeds.items():
         print(conference, "projected seeds:", ', '.join(f"{i}. {t}" for i, t in enumerate(names[:10], 1)))
 
@@ -387,14 +400,14 @@ def first_round(conference, seed, destination, slot):
     else:
         opponent = 9 - seed
         opponent_team = seeds[conference][opponent - 1] if opponent <= 6 else None
-        matchup = [seeds[conference][seed - 1], seed, 0, opponent_team, opponent, 0]
+        matchup = [seeds[conference][seed - 1], seed, opponent_team, opponent]
     return matchup + [destination, slot, 'Semifinals']
 
 def play_in(conference, series_1, series_2):
     """Seeds 7-10 play for the 7 and 8 spots."""
     names = seeds[conference]
-    for_8th = [None, None, None, None, series_1, 3, None, None, 'First Round']
-    play_in_func([names[6], 7, names[7], 8, series_2, 3, for_8th, 0, 'First Round'])
+    for_8th = [None, None, None, None, series_1, 2, None, None, 'First Round']
+    play_in_func([names[6], 7, names[7], 8, series_2, 2, for_8th, 0, 'First Round'])
     play_in_func([names[8], 9, names[9], 10, for_8th, 2, None, None, 'Play-In'])
     play_in_func(for_8th)
 ```
@@ -421,27 +434,26 @@ for i in range(num_sims):
     #The Finals
     champs = [None, None]
 
-    nba_finals = [None, None, 0, None, None, 0, champs, 0, 'Champion']
+    nba_finals = [None, None, None, None, champs, 0, 'Champion']
 
     #East Playoffs
-    east_finals = [None, None, 0, None, None, 0, nba_finals, 3, 'NBA Finals']
-    east_semi_2 = [None, None, 0, None, None, 0, east_finals, 3, 'Conference Finals']
-    east_semi_1 = [None, None, 0, None, None, 0, east_finals, 0, 'Conference Finals']
-    east_series_4 = first_round('East', 4, east_semi_1, 3)
-    east_series_3 = first_round('East', 3, east_semi_2, 3)
+    east_finals = [None, None, None, None, nba_finals, 2, 'NBA Finals']
+    east_semi_2 = [None, None, None, None, east_finals, 2, 'Conference Finals']
+    east_semi_1 = [None, None, None, None, east_finals, 0, 'Conference Finals']
+    east_series_4 = first_round('East', 4, east_semi_1, 2)
+    east_series_3 = first_round('East', 3, east_semi_2, 2)
     east_series_2 = first_round('East', 2, east_semi_2, 0)
     #the structure of the lists is:
-    #home team, home seed, unused,
-    #away team, away seed, unused,
-    #destination, games won, round advanced
+    #home team, home seed, away team, away seed,
+    #winner's next series, winner's place in it, round the winner reaches
     east_series_1 = first_round('East', 1, east_semi_1, 0)
 
     #West Playoffs
-    west_finals = [None, None, 0, None, None, 0, nba_finals, 0, 'NBA Finals']
-    west_semi_2 = [None, None, 0, None, None, 0, west_finals, 3, 'Conference Finals']
-    west_semi_1 = [None, None, 0, None, None, 0, west_finals, 0, 'Conference Finals']
-    west_series_4 = first_round('West', 4, west_semi_1, 3)
-    west_series_3 = first_round('West', 3, west_semi_2, 3)
+    west_finals = [None, None, None, None, nba_finals, 0, 'NBA Finals']
+    west_semi_2 = [None, None, None, None, west_finals, 2, 'Conference Finals']
+    west_semi_1 = [None, None, None, None, west_finals, 0, 'Conference Finals']
+    west_series_4 = first_round('West', 4, west_semi_1, 2)
+    west_series_3 = first_round('West', 3, west_semi_2, 2)
     west_series_2 = first_round('West', 2, west_semi_2, 0)
     west_series_1 = first_round('West', 1, west_semi_1, 0)
 
@@ -1089,7 +1101,7 @@ model_df <- model_df %>%
 # season-level elo_rating, this only reflects games played before tip-off
 pre_elo <- read.csv(data_path("NBA Pre-Game Elo.csv"),
                     stringsAsFactors = FALSE) %>%
-  select(game_id, pre_home_elo, pre_away_elo, home_court)
+  select(game_id, pre_home_elo, pre_away_elo, home_court_elo)
 
 # Latest Elo ratings, used by predict_matchup for upcoming games
 current_elo <- read.csv(data_path("NBA Elo Ratings.csv"),
@@ -1109,6 +1121,8 @@ model_df <- model_df %>%
 model_df <- model_df %>%
   mutate(
     diff_pre_elo    = pre_home_elo - pre_away_elo,
+    # Elo's own prediction: about 28 Elo points per point of margin
+    elo_margin      = (diff_pre_elo + home_court_elo) / 28,
     diff_elo_rating = home_elo_rating - away_elo_rating,
     diff_off_rating = home_off_rating - away_off_rating,
     diff_def_rating = home_def_rating - away_def_rating,
@@ -1356,8 +1370,7 @@ results <- model_df[test_idx, ] %>%
     game_id = home_game_id,
     actual  = point_margin,
     model   = predict(bst_reg, dtest),
-    # about 28 Elo points per point of margin
-    elo     = (diff_pre_elo + home_court) / 28,
+    elo     = elo_margin,
     home    = mean(y[train_idx])
   ) %>%
   left_join(read_lines(), by = "game_id") %>%
@@ -1439,7 +1452,7 @@ if (cfg$run_backtest) {
       transmute(game_id = home_game_id, season = year, actual = point_margin,
                 model   = predict_season(year, feature_cols),
                 without = predict_season(year, setdiff(feature_cols, rest_inj_feats)),
-                elo     = (diff_pre_elo + home_court) / 28)
+                elo     = elo_margin)
   })) %>%
     left_join(read_lines(), by = "game_id") %>%
     mutate(line = -home_spread)
