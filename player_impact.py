@@ -3,7 +3,8 @@
 Usage: python player_impact.py PLAYER_BOX_CSV SCHEDULE_CSV OUTPUT_CSV [TODAY]
 
 With TODAY (YYYY-MM-DD), games scheduled that day are added using ESPN's current
-injury list. Players listed as out are missing; day-to-day players count as playing.
+injury list. Players listed as out are missing; day-to-day players count as playing,
+even when they have been away for a while.
 
 How an injury is measured
 1. Each player has a running production rate (game score per minute) and
@@ -23,13 +24,13 @@ How an injury is measured
 For past games, who played is taken from the box score, which stands in for the
 final injury report shortly before tip-off.
 """
-import json
 import re
 import sys
-import urllib.request
 
 import numpy as np
 import pandas as pd
+
+from betting_lines import get_json
 
 GAME_DECAY = 0.97         # weight kept per player game; half-life of about 23 games
 MINUTES_DECAY = 0.85      # expected minutes follow a player's role more quickly
@@ -39,7 +40,8 @@ ROTATION_MINUTES = 12     # expected minutes needed to count as a rotation playe
 REPLACEMENT = 0.75        # replacement production as a share of the league average
 LEAGUE_GAME_SCORE = 0.40  # typical game score per minute
 MAX_REST = 5              # more days off than this count the same
-RECENT_GAMES = 10         # a player unseen for this many team games is not in today's lineup
+RECENT_GAMES = 10         # a player unseen for this many team games is not in today's lineup,
+                          # unless ESPN lists them as day-to-day
 INJURIES_URL = "https://site.api.espn.com/apis/site/v2/sports/basketball/nba/injuries"
 
 # player box score columns used below
@@ -95,19 +97,17 @@ class Player:
                          MINUTES_DECAY * self.expected + (1 - MINUTES_DECAY) * minutes)
 
 
-def players_out():
-    """ESPN ids of the players listed as out right now."""
-    with urllib.request.urlopen(INJURIES_URL, timeout=30) as response:
-        teams = json.load(response)["injuries"]
-    out = set()
-    for injury in (i for team in teams for i in team["injuries"] if i["status"] == "Out"):
+def injured_players():
+    """ESPN ids of the players listed as out, and as day-to-day, right now."""
+    listed = {"Out": set(), "Day-To-Day": set()}
+    for injury in (i for team in get_json(INJURIES_URL)["injuries"] for i in team["injuries"]):
         links = " ".join(link["href"] for link in injury["athlete"].get("links", []))
         match = re.search(r"/id/(\d+)", links)
-        if match:
-            out.add(int(match.group(1)))
-    if not out:
+        if match and injury["status"] in listed:
+            listed[injury["status"]].add(int(match.group(1)))
+    if not listed["Out"]:
         raise ValueError("ESPN's injury list came back empty")
-    return out
+    return listed["Out"], listed["Day-To-Day"]
 
 
 def lineup_features(missing_players, available_players, usual):
@@ -126,11 +126,11 @@ def lineup_features(missing_players, available_players, usual):
     return missing, (*missing, best, *(missing - usual), *(240 * lineup))
 
 
-def absence_features(box, upcoming=(), out=frozenset()):
+def absence_features(box, upcoming=(), out=frozenset(), day_to_day=frozenset()):
     """One row per team and game.
 
-    upcoming lists (game_id, team_id, season) for games not played yet, and out
-    holds the ids of the players who will miss them.
+    upcoming lists (game_id, team_id, season) for games not played yet, out holds
+    the ids of the players who will miss them, and day_to_day of those who may play.
     """
     players, rosters, absorbed, team_games, rows = {}, {}, {}, {}, []
 
@@ -168,8 +168,8 @@ def absence_features(box, upcoming=(), out=frozenset()):
     for game_id, team, season in upcoming:
         key = (team, season)
         roster = rosters.get(key, set())
-        available = [p for p in map(players.get, roster - out)
-                     if p.team == team and team_games[key] - p.last_game < RECENT_GAMES]
+        available = [players[a] for a in roster - out if players[a].team == team
+                     and (a in day_to_day or team_games[key] - players[a].last_game < RECENT_GAMES)]
         _, features = lineup_features(missing_from(team, roster & out), available,
                                       absorbed.get(key, np.zeros(3)))
         rows.append((game_id, team, *features))
@@ -195,12 +195,13 @@ def rest_features(schedule):
 def build_features(player_box_path, schedule_path, output_path, today=None):
     schedule = pd.read_csv(schedule_path, low_memory=False,
                            usecols=["game_id", "season", "game_date", "home_id", "away_id"])
-    upcoming, out = [], frozenset()
+    upcoming, out, day_to_day = [], frozenset(), frozenset()
     if today:
         games = schedule[schedule["game_date"].astype(str).str[:10] == today]
         upcoming = [(g.game_id, team, g.season) for g in games.itertuples() for team in (g.home_id, g.away_id)]
-        out = players_out() if upcoming else out
-    absences = absence_features(load_player_games(player_box_path), upcoming, out)
+        if upcoming:
+            out, day_to_day = injured_players()
+    absences = absence_features(load_player_games(player_box_path), upcoming, out, day_to_day)
     team_games = rest_features(schedule).merge(absences, on=["game_id", "team_id"], how="left")
     features = schedule[["game_id", "home_id", "away_id"]]
     for side in ("home", "away"):

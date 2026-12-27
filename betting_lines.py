@@ -5,7 +5,8 @@ SEASON is the year the season ends in, so 2026 means 2025-26.
 
 Games already in OUTPUT_CSV are not looked up again, so a daily run only
 fetches new games. OUTPUT_CSV can hold several seasons. Games that ESPN has no
-line for are saved with an empty spread.
+line for are saved with an empty spread. Games whose lookup failed are not saved,
+so the next run tries them again.
 """
 import json
 import sys
@@ -41,12 +42,14 @@ def get_json(url):
 
 def finished_games(season):
     """List finished regular-season, play-in and playoff games."""
-    months = [(season - 1, m) for m in (10, 11, 12)] + [(season, m) for m in range(1, 7)]
+    # 2019-20 ran into October 2020
+    months = [(season - 1, m) for m in (10, 11, 12)] + [(season, m) for m in range(1, 11)]
     games = {}
     for year, month in months:
         for event in get_json(f"{API}scoreboard?dates={year}{month:02d}&limit=1000")["events"]:
             # season types: 2 regular season, 3 playoffs, 5 play-in
-            if event["season"]["type"] not in (2, 3, 5) or not event["status"]["type"]["completed"]:
+            if (event["season"]["year"] != season or event["season"]["type"] not in (2, 3, 5)
+                    or not event["status"]["type"]["completed"]):
                 continue
             game = event["competitions"][0]
             if game["type"]["abbreviation"] == "ALLSTAR":
@@ -84,16 +87,24 @@ def add_line(game):
             "away_moneyline": line["awayTeamOdds"].get("moneyLine")}
 
 
+def try_add_line(game):
+    """The game with its line, or None when the lookup failed."""
+    try:
+        return add_line(game)
+    except OSError as error:   # covers every network error
+        print(f"Lookup failed for game {game['game_id']}: {error}")
+
+
 def update_lines(season, path):
     path = Path(path)
     saved = pd.read_csv(path) if path.exists() else pd.DataFrame(columns=COLUMNS)
     games = finished_games(season)
     todo = [g for game_id, g in games.items() if game_id not in set(saved["game_id"])]
     with ThreadPoolExecutor(4) as pool:
-        new = pd.DataFrame(list(pool.map(add_line, todo)), columns=COLUMNS)
+        new = pd.DataFrame([g for g in pool.map(try_add_line, todo) if g], columns=COLUMNS)
     lines = pd.concat([df for df in (saved, new) if len(df)] or [new])
     lines.sort_values(["date", "game_id"]).to_csv(path, index=False)
-    print(f"{len(games)} finished games, {len(todo)} looked up, {lines.loc[lines['season'] == season, 'home_spread'].notna().sum()} have a line")
+    print(f"{len(games)} finished games, {len(new)} of {len(todo)} looked up, {lines.loc[lines['season'] == season, 'home_spread'].notna().sum()} have a line")
 
 
 if __name__ == "__main__":

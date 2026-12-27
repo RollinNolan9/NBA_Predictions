@@ -11,6 +11,7 @@ from zoneinfo import ZoneInfo
 
 import pandas as pd
 
+import betting_lines
 import live_test
 import player_impact
 
@@ -33,6 +34,35 @@ class AllStarBreak(unittest.TestCase):
             games.to_csv(path, index=False)
             features = player_impact.absence_features(player_impact.load_player_games(path))
         self.assertEqual(features["missing_minutes"].tolist(), [0, 36])
+
+
+class ReturningPlayer(unittest.TestCase):
+    def test_day_to_day_player_is_in_the_lineup_after_a_long_absence(self):
+        star = player_games([(f"2026-01-{day:02d}", 1, 36 if day < 5 else 0) for day in range(1, 21)])
+        starter = star.assign(athlete_id=8, minutes=30, points=5)
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "box.csv"
+            pd.concat([star, starter]).to_csv(path, index=False)
+            box = player_impact.load_player_games(path)
+        upcoming = [(99, 1, 2026)]
+        without = player_impact.absence_features(box, upcoming)["lineup_value"].iloc[-1]
+        with_star = player_impact.absence_features(box, upcoming, day_to_day={7})["lineup_value"].iloc[-1]
+        self.assertGreater(with_star, without)
+
+
+class BettingLines(unittest.TestCase):
+    def test_one_failed_lookup_keeps_the_rest(self):
+        def add_line(game):
+            if game["game_id"] == 2:
+                raise TimeoutError("no answer")
+            return game
+        games = {i: {"game_id": i, "date": "2026-01-01", "season": 2026} for i in (1, 2, 3)}
+        with tempfile.TemporaryDirectory() as folder, contextlib.redirect_stdout(io.StringIO()), \
+                mock.patch.object(betting_lines, "finished_games", return_value=games), \
+                mock.patch.object(betting_lines, "add_line", add_line):
+            path = Path(folder) / "lines.csv"
+            betting_lines.update_lines(2026, path)
+            self.assertEqual(pd.read_csv(path)["game_id"].tolist(), [1, 3])
 
 
 class TeamRecords(unittest.TestCase):

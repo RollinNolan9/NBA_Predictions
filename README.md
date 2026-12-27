@@ -22,7 +22,7 @@ A rebuild takes about two minutes after that and needs an internet connection.
 
 `player_impact.py` turns injuries into numbers. A missing player counts for their expected minutes times how far their recent production is above a replacement player's, so a star out costs a lot and a tenth man almost nothing. A new absence counts for more than an old one, because team ratings adjust to a long absence.
 
-Predictions for today's games use ESPN's injury list at the time you run the rebuild, so run it as close to tip-off as you can. They are saved to `NBA Predictions Today.csv`.
+Predictions for today's games use ESPN's injury list at the time you run the rebuild, so run it as close to tip-off as you can. Players listed as day-to-day count as playing. They are saved to `NBA Predictions Today.csv`.
 
 ## No-money test
 
@@ -30,7 +30,7 @@ Predictions for today's games use ESPN's injury list at the time you run the reb
 
 ## Tests
 
-`python -m unittest` checks the injury features and the no-money test's scoring.
+`python -m unittest` checks the injury features, team records, line downloads and the no-money test's scoring.
 
 ## Settings
 
