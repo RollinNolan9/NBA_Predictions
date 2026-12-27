@@ -65,6 +65,9 @@ def snapshot(data_dir, log_dir):
             "book": line["provider"]["name"],
             "home_price": line["homeTeamOdds"].get("spreadOdds"),
             "away_price": line["awayTeamOdds"].get("spreadOdds")})
+    if not rows:
+        print("No games could be saved.")
+        return
 
     injuries = [{"team": team["displayName"], "player": i["athlete"]["displayName"],
                  "status": i["status"], "updated": i["date"]}
@@ -77,9 +80,8 @@ def snapshot(data_dir, log_dir):
     games = pd.DataFrame(rows)
     games.to_csv(log / f"snapshot {stamp}.csv", index=False)
     print(f"Saved {len(games)} of {len(waiting)} games")
-    if len(games):
-        print(games.assign(edge=games["model"] - games["line"])[
-            ["away_team", "home_team", "model", "line", "edge"]].round(1).to_string(index=False))
+    print(games.assign(edge=games["model"] - games["line"])[
+        ["away_team", "home_team", "model", "line", "edge"]].round(1).to_string(index=False))
 
 
 def closing_line(game_id, book):
@@ -95,9 +97,9 @@ def closing_line(game_id, book):
 
 
 def score_games(games, log_dir):
-    """Add the closing line and final margin, looking each finished game up once."""
+    """Add the closing line and final margin, looking games up until their closing line is posted."""
     path = Path(log_dir) / "results.csv"
-    known = pd.read_csv(path) if path.exists() else pd.DataFrame(columns=["game_id", "close", "actual"])
+    known = pd.read_csv(path).dropna(subset=["close"]) if path.exists() else pd.DataFrame(columns=["game_id", "close", "actual"])
     new = []
     for game_id, book in games[["game_id", "book"]].drop_duplicates("game_id").itertuples(index=False):
         if game_id in set(known["game_id"]):
@@ -130,12 +132,12 @@ def describe(name, picks):
 
 
 def report(log_dir):
-    files = sorted(Path(log_dir).glob("snapshot *.csv"))
-    frames = [f for f in map(pd.read_csv, files) if len(f)]
-    if not frames:
+    # older versions left an empty file when no game could be saved
+    files = [f for f in sorted(Path(log_dir).glob("snapshot *.csv")) if f.read_text().strip()]
+    if not files:
         print("No snapshots yet.")
         return
-    log = pd.concat(frames).sort_values("taken_at")
+    log = pd.concat(map(pd.read_csv, files)).sort_values("taken_at")
     scored = score_games(log, log_dir)
     print(f"{len(files)} snapshots, {log['game_id'].nunique()} games, {scored['game_id'].nunique()} finished")
     if scored.empty:

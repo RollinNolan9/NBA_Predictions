@@ -17,11 +17,12 @@ run_backtest: false
 # Playoff bracket.
 # Left empty, seeds 1-10 in each conference are projected from the current
 # standings and the play-in is simulated. Once the real bracket is set, list
-# the eight first-round series here, with any games already won, for example:
+# the eight first-round series here. Games already won are counted from the
+# schedule. For example:
 #
 # playoff_series:
-#   - {conference: East, high_seed: 1, high_team: "Cleveland Cavaliers", high_wins: 1,
-#      low_seed: 8, low_team: "Miami Heat", low_wins: 0}
+#   - {conference: East, high_seed: 1, high_team: "Cleveland Cavaliers",
+#      low_seed: 8, low_team: "Miami Heat"}
 playoff_series: []
 
 conferences:

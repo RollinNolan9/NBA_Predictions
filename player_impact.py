@@ -57,6 +57,9 @@ TEAM_FEATURES = ["rest", "back_to_back", "games_last_7",
 
 def load_player_games(path):
     box = pd.read_csv(path, usecols=COLUMNS, low_memory=False)
+    # ESPN numbers the NBA teams 1 to 30. All-Star sides come after that, and
+    # would otherwise count as the player's latest team.
+    box = box[box["team_id"] <= 30].copy()
     box["minutes"] = box["minutes"].fillna(0)
     box["plus_minus"] = pd.to_numeric(box["plus_minus"].astype(str).str.lstrip("+"),
                                       errors="coerce").fillna(0)

@@ -28,10 +28,14 @@ Predictions for today's games use ESPN's injury list at the time you run the reb
 
 `live_test.py` checks whether the betting line moves toward the model before tip-off. After a rebuild, `python live_test.py snapshot DATA_DIR LOG_DIR` saves today's predictions, injuries and lines together. `python live_test.py report LOG_DIR` scores every snapshot so far. The rules for deciding are at the top of the file.
 
+## Tests
+
+`python -m unittest` checks the injury features and the no-money test's scoring.
+
 ## Settings
 
 Everything adjustable is in `config.yml`: data folder, seasons, number of simulations, the backtest and the playoff bracket.
 
 - **Season:** `auto` picks the season in progress, so nothing needs changing each year.
-- **Playoff bracket:** until you fill in `playoff_series`, seeds are projected from the current standings, using win percentage and then Elo rather than the NBA's full tiebreakers. Fill it in once the real bracket is set.
+- **Playoff bracket:** until you fill in `playoff_series`, seeds are projected from the current standings, using win percentage and then Elo rather than the NBA's full tiebreakers. Fill it in once the real bracket is set. Playoff games already played are counted from the schedule.
 - **Backtest:** `run_backtest: true` replays every season from 2013-14 up to the test season against the betting line. The first run downloads those lines, which takes about 15 minutes.
