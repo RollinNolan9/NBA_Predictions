@@ -1,13 +1,12 @@
 Type: project
-Description: R packages used by NBA Elo Code.qmd and NBA Elo Project.Rmd.
+Description: R packages used by NBA Elo Code.qmd.
 Imports:
+    dplyr,
     hoopR,
     knitr,
-    pROC,
     quarto,
     reticulate,
     rmarkdown,
     slider,
-    tidyverse,
     xgboost,
     yaml
